@@ -48,6 +48,7 @@ fn sample_offer(sender_id: DeviceId) -> TransferOffer {
         ],
         total_size_bytes: 6144,
         note: Some("Integration test bundle".to_string()),
+        preferred_chunk_size_bytes: None,
     }
 }
 
@@ -111,7 +112,10 @@ async fn quic_mtls_handshake_offer_accept_and_ping_succeeds() {
     let receiver_outcome = server_task.await.expect("server task finishes");
 
     assert_eq!(sender_outcome.peer_device, receiver_info);
-    assert!(matches!(sender_outcome.decision, OfferDecision::Accepted(_)));
+    assert!(matches!(
+        sender_outcome.decision,
+        OfferDecision::Accepted(_)
+    ));
     assert_eq!(sender_outcome.transfer.state(), &TransferState::Accepted);
     assert!(sender_outcome.metrics.control_ping_rtt.is_some());
     assert_eq!(sender_outcome.negotiated, receiver_outcome.negotiated);
@@ -140,7 +144,11 @@ async fn quic_transfer_reject_flow_succeeds() {
     let shutdown_rx = shutdown.subscribe();
 
     let server_task = tokio::spawn(async move {
-        let session = server.accept_managed().await.expect("accept").expect("peer");
+        let session = server
+            .accept_managed()
+            .await
+            .expect("accept")
+            .expect("peer");
         let outcome = session
             .handle_offer(shutdown_rx, |_peer, _offer| async {
                 Err(Some("Disk policy declined".to_string()))
@@ -213,7 +221,11 @@ async fn capability_negotiation_over_quic_handles_overlap_and_rejects_incompatib
     let server_task = tokio::spawn({
         let rx = shutdown.subscribe();
         async move {
-            let session = server.accept_managed().await.expect("accept").expect("peer");
+            let session = server
+                .accept_managed()
+                .await
+                .expect("accept")
+                .expect("peer");
             let outcome = session
                 .handle_offer(rx, |_p, _o| async { Ok(()) })
                 .await
@@ -271,7 +283,11 @@ async fn capability_negotiation_over_quic_handles_overlap_and_rejects_incompatib
     let addr2 = server2.local_addr().expect("addr2");
     let rx2 = shutdown.subscribe();
     let task2 = tokio::spawn(async move {
-        let session = server2.accept_managed().await.expect("accept").expect("peer");
+        let session = server2
+            .accept_managed()
+            .await
+            .expect("accept")
+            .expect("peer");
         let res = session.handle_offer(rx2, |_p, _o| async { Ok(()) }).await;
         drop(session);
         server2.shutdown().await;
@@ -292,12 +308,17 @@ async fn capability_negotiation_over_quic_handles_overlap_and_rejects_incompatib
     let res2 = conn2
         .run_sender_offer(sample_offer(sender_id.device_id), false)
         .await;
-    assert!(matches!(res2, Err(TransportError::HandshakeRejected { .. })));
+    assert!(matches!(
+        res2,
+        Err(TransportError::HandshakeRejected { .. })
+    ));
     client2.shutdown().await;
     let server2_res = task2.await.expect("task2");
     assert!(matches!(
         server2_res,
-        Err(TransportError::Core(CoreError::UnsupportedMandatoryCapability(_)))
+        Err(TransportError::Core(
+            CoreError::UnsupportedMandatoryCapability(_)
+        ))
     ));
 }
 
@@ -381,7 +402,10 @@ async fn server_rejects_unpinned_client_certificate() {
 
     rogue_client.shutdown().await;
     let server_res = server_task.await.expect("server task");
-    assert!(server_res.is_err(), "server must reject unpinned client cert");
+    assert!(
+        server_res.is_err(),
+        "server must reject unpinned client cert"
+    );
 }
 
 #[tokio::test]
@@ -478,7 +502,10 @@ async fn server_rejects_client_without_client_certificate() {
     client_ep.wait_idle().await;
 
     let server_res = server_task.await.expect("server task");
-    assert!(server_res.is_err(), "server must reject missing client cert");
+    assert!(
+        server_res.is_err(),
+        "server must reject missing client cert"
+    );
 }
 
 #[tokio::test]
@@ -504,7 +531,11 @@ async fn protocol_version_mismatch_is_rejected() {
     let rx = shutdown.subscribe();
 
     let server_task = tokio::spawn(async move {
-        let session = server.accept_managed().await.expect("accept").expect("peer");
+        let session = server
+            .accept_managed()
+            .await
+            .expect("accept")
+            .expect("peer");
         let res = session.handle_offer(rx, |_p, _o| async { Ok(()) }).await;
         drop(session);
         server.shutdown().await;
@@ -555,7 +586,11 @@ async fn spoofed_device_id_in_client_hello_is_rejected() {
     let rx = shutdown.subscribe();
 
     let server_task = tokio::spawn(async move {
-        let session = server.accept_managed().await.expect("accept").expect("peer");
+        let session = server
+            .accept_managed()
+            .await
+            .expect("accept")
+            .expect("peer");
         let res = session.handle_offer(rx, |_p, _o| async { Ok(()) }).await;
         drop(session);
         server.shutdown().await;
@@ -574,9 +609,7 @@ async fn spoofed_device_id_in_client_hello_is_rejected() {
         .await
         .expect("connect");
 
-    let sender_res = conn
-        .run_sender_offer(sample_offer(spoofed_id), false)
-        .await;
+    let sender_res = conn.run_sender_offer(sample_offer(spoofed_id), false).await;
     assert!(matches!(
         sender_res,
         Err(TransportError::RemoteProtocolError { .. })
@@ -607,7 +640,11 @@ async fn malformed_and_oversized_frames_over_quic_do_not_panic() {
     let rx = shutdown.subscribe();
 
     let server_task = tokio::spawn(async move {
-        let session = server.accept_managed().await.expect("accept").expect("peer");
+        let session = server
+            .accept_managed()
+            .await
+            .expect("accept")
+            .expect("peer");
         let res = session.handle_offer(rx, |_p, _o| async { Ok(()) }).await;
         drop(session);
         server.shutdown().await;
@@ -632,7 +669,10 @@ async fn malformed_and_oversized_frames_over_quic_do_not_panic() {
     send.finish().expect("finish");
 
     let codec = FrameCodec::default();
-    let response = codec.read_message(&mut recv).await.expect("read error response");
+    let response = codec
+        .read_message(&mut recv)
+        .await
+        .expect("read error response");
     assert!(matches!(response, ControlMessage::Error(_)));
 
     client.shutdown().await;
@@ -657,7 +697,11 @@ async fn unexpected_message_order_is_rejected() {
     let rx = shutdown.subscribe();
 
     let server_task = tokio::spawn(async move {
-        let session = server.accept_managed().await.expect("accept").expect("peer");
+        let session = server
+            .accept_managed()
+            .await
+            .expect("accept")
+            .expect("peer");
         let res = session.handle_offer(rx, |_p, _o| async { Ok(()) }).await;
         drop(session);
         server.shutdown().await;
@@ -715,7 +759,11 @@ async fn connection_to_unreachable_port_times_out_cleanly() {
     .expect("bind client");
 
     let res = client
-        .connect(unused_addr, dummy_server.device_id, Duration::from_millis(250))
+        .connect(
+            unused_addr,
+            dummy_server.device_id,
+            Duration::from_millis(250),
+        )
         .await;
     assert!(matches!(res, Err(TransportError::ConnectTimeout { .. })));
     client.shutdown().await;
@@ -725,13 +773,13 @@ async fn connection_to_unreachable_port_times_out_cleanly() {
 async fn direct_control_hello_types_compile_and_verify() {
     let caps = PeerCapabilities::phase1_default();
     let hello = ClientHello {
-        version: ProtocolVersion::CURRENT,
+        version: ProtocolVersion::V1_0,
         device: make_device(DeviceId::from_bytes([1u8; 32]), "A"),
         capabilities: caps.clone(),
     };
     let server_hello = ServerHello {
         accepted: true,
-        version: ProtocolVersion::CURRENT,
+        version: ProtocolVersion::V1_0,
         device: make_device(DeviceId::from_bytes([2u8; 32]), "B"),
         capabilities: caps,
         negotiated: None,
@@ -821,9 +869,11 @@ async fn idle_authenticated_connection_times_out_at_client_hello_and_server_reco
     let shutdown_clone = shutdown.clone();
     let server_task = tokio::spawn(async move {
         server_clone
-            .serve(shutdown_clone, Some(2), |_peer_id, _peer_info, _offer| async {
-                Ok(())
-            })
+            .serve(
+                shutdown_clone,
+                Some(2),
+                |_peer_id, _peer_info, _offer| async { Ok(()) },
+            )
             .await
     });
 
@@ -890,7 +940,11 @@ async fn incomplete_handshake_and_slow_frame_delivery_time_out() {
     let rx = shutdown.subscribe();
 
     let server_task = tokio::spawn(async move {
-        let session = server.accept_managed().await.expect("accept").expect("peer");
+        let session = server
+            .accept_managed()
+            .await
+            .expect("accept")
+            .expect("peer");
         let res = session.handle_offer(rx, |_p, _o| async { Ok(()) }).await;
         drop(session);
         server.shutdown().await;
@@ -914,7 +968,7 @@ async fn incomplete_handshake_and_slow_frame_delivery_time_out() {
         .write_message(
             &mut send,
             &ControlMessage::ClientHello(ClientHello {
-                version: ProtocolVersion::CURRENT,
+                version: ProtocolVersion::V1_0,
                 device: make_device(sender_id.device_id, "SlowSender"),
                 capabilities: PeerCapabilities::phase1_default(),
             }),
@@ -922,10 +976,16 @@ async fn incomplete_handshake_and_slow_frame_delivery_time_out() {
         .await
         .expect("write ClientHello");
 
-    let _sh = codec.read_message(&mut recv).await.expect("read ServerHello");
+    let _sh = codec
+        .read_message(&mut recv)
+        .await
+        .expect("read ServerHello");
 
     send.write_all(&[0x00, 0x01]).await.expect("partial header");
-    let err_msg = codec.read_message(&mut recv).await.expect("read timeout error");
+    let err_msg = codec
+        .read_message(&mut recv)
+        .await
+        .expect("read timeout error");
     assert!(matches!(err_msg, ControlMessage::Error(_)));
 
     conn.close(b"done");
@@ -964,7 +1024,11 @@ async fn approval_timeout_sends_rejection_and_frees_session() {
     let rx = shutdown.subscribe();
 
     let server_task = tokio::spawn(async move {
-        let session = server.accept_managed().await.expect("accept").expect("peer");
+        let session = server
+            .accept_managed()
+            .await
+            .expect("accept")
+            .expect("peer");
         let res = session
             .handle_offer(rx, |_p, _o| async {
                 tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1077,10 +1141,16 @@ async fn admission_controller_enforces_global_and_per_peer_bounds_under_flood() 
         .connect(server_addr, receiver_id.device_id, Duration::from_secs(2))
         .await
     {
-        Ok(conn) => conn.run_sender_offer(sample_offer(peer_a.device_id), false).await,
+        Ok(conn) => {
+            conn.run_sender_offer(sample_offer(peer_a.device_id), false)
+                .await
+        }
         Err(e) => Err(e),
     };
-    assert!(a2_res.is_err(), "second concurrent session from peer_a must be rejected");
+    assert!(
+        a2_res.is_err(),
+        "second concurrent session from peer_a must be rejected"
+    );
 
     let client_b = MeshDropClient::bind(
         loopback(),
@@ -1097,8 +1167,18 @@ async fn admission_controller_enforces_global_and_per_peer_bounds_under_flood() 
     entered_rx.recv().await.expect("b entered approval");
 
     assert_eq!(server.admission().active_sessions(), 2);
-    assert_eq!(server.admission().active_sessions_for_peer(peer_a.device_id), 1);
-    assert_eq!(server.admission().active_sessions_for_peer(peer_b.device_id), 1);
+    assert_eq!(
+        server
+            .admission()
+            .active_sessions_for_peer(peer_a.device_id),
+        1
+    );
+    assert_eq!(
+        server
+            .admission()
+            .active_sessions_for_peer(peer_b.device_id),
+        1
+    );
 
     release_signal.cancel();
     assert!(matches!(
@@ -1174,7 +1254,10 @@ async fn cancellation_terminates_active_waiting_session_cleanly() {
     let offer = sample_offer(sender_id.device_id);
     let sender_task = tokio::spawn(async move { conn.run_sender_offer(offer, false).await });
 
-    entered_rx.recv().await.expect("session reached approval stage");
+    entered_rx
+        .recv()
+        .await
+        .expect("session reached approval stage");
     shutdown.cancel();
 
     let summary = server_task.await.expect("serve exits promptly on cancel");

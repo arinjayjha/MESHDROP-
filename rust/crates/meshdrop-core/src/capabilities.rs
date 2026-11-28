@@ -88,13 +88,33 @@ pub struct PeerCapabilities {
 }
 
 impl PeerCapabilities {
-    /// Default capabilities for Phase 1 / 1.5 control-plane peers.
+    /// Default capabilities for Phase 1 / 1.5 / 1.6 control-only peers.
     #[must_use]
     pub fn phase1_default() -> Self {
         Self {
-            supported_versions: vec![ProtocolVersion::CURRENT],
+            supported_versions: vec![ProtocolVersion::V1_0],
             required_features: vec![ProtocolFeature::ControlHandshakeV1],
             optional_features: vec![],
+            hash_algorithms: vec![HashAlgorithm::Blake3],
+            min_chunk_size_bytes: MIN_SUPPORTED_CHUNK_SIZE_BYTES,
+            max_chunk_size_bytes: MAX_SUPPORTED_CHUNK_SIZE_BYTES,
+            max_files_per_transfer: DEFAULT_MAX_FILES_PER_TRANSFER,
+            max_file_size_bytes: DEFAULT_MAX_FILE_SIZE_BYTES,
+            max_total_transfer_bytes: DEFAULT_MAX_TOTAL_TRANSFER_BYTES,
+        }
+    }
+
+    /// Default capabilities for Phase 2 peers supporting chunked streaming and bitmap resume,
+    /// while remaining backward-compatible with Phase 1 control-only peers.
+    #[must_use]
+    pub fn phase2_default() -> Self {
+        Self {
+            supported_versions: vec![ProtocolVersion::V1_0, ProtocolVersion::V1_1],
+            required_features: vec![ProtocolFeature::ControlHandshakeV1],
+            optional_features: vec![
+                ProtocolFeature::ChunkedTransferV1,
+                ProtocolFeature::ResumeBitmapV1,
+            ],
             hash_algorithms: vec![HashAlgorithm::Blake3],
             min_chunk_size_bytes: MIN_SUPPORTED_CHUNK_SIZE_BYTES,
             max_chunk_size_bytes: MAX_SUPPORTED_CHUNK_SIZE_BYTES,
@@ -281,12 +301,32 @@ mod tests {
         let client = PeerCapabilities::phase1_default();
         let server = PeerCapabilities::phase1_default();
         let negotiated = negotiate_capabilities(&client, &server).expect("negotiate succeeds");
-        assert_eq!(negotiated.version, ProtocolVersion::CURRENT);
+        assert_eq!(negotiated.version, ProtocolVersion::V1_0);
         assert_eq!(
             negotiated.agreed_features,
             vec![ProtocolFeature::ControlHandshakeV1]
         );
         assert_eq!(negotiated.hash_algorithm, HashAlgorithm::Blake3);
+
+        let p2_client = PeerCapabilities::phase2_default();
+        let p2_server = PeerCapabilities::phase2_default();
+        let p2_neg = negotiate_capabilities(&p2_client, &p2_server).expect("phase 2 negotiates");
+        assert_eq!(p2_neg.version, ProtocolVersion::V1_1);
+        assert_eq!(
+            p2_neg.agreed_features,
+            vec![
+                ProtocolFeature::ControlHandshakeV1,
+                ProtocolFeature::ChunkedTransferV1,
+                ProtocolFeature::ResumeBitmapV1,
+            ]
+        );
+
+        let fallback = negotiate_capabilities(&p2_client, &server).expect("p2->p1 fallback ok");
+        assert_eq!(fallback.version, ProtocolVersion::V1_0);
+        assert_eq!(
+            fallback.agreed_features,
+            vec![ProtocolFeature::ControlHandshakeV1]
+        );
     }
 
     #[test]

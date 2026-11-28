@@ -3,8 +3,9 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use meshdrop_core::{CoreError, DeviceId, ProtocolVersion};
+use meshdrop_core::{CoreError, DeviceId, ProtocolVersion, TransferId};
 use meshdrop_protocol::ProtocolError;
+use meshdrop_storage::StorageError;
 use thiserror::Error;
 
 /// Errors produced by QUIC endpoint setup, TLS authentication, or control-stream exchange.
@@ -21,6 +22,10 @@ pub enum TransportError {
     /// Protocol framing or message validation failure.
     #[error("protocol error: {0}")]
     Protocol(#[from] ProtocolError),
+
+    /// Storage validation, containment, quota, or commit failure.
+    #[error("storage error: {0}")]
+    Storage(#[from] StorageError),
 
     /// Certificate generation failure.
     #[error("certificate generation failed: {0}")]
@@ -148,4 +153,32 @@ pub enum TransportError {
     /// Offered `TransferAccept`/`TransferReject` did not match the active `TransferId`.
     #[error("transfer ID mismatch in peer response")]
     TransferIdMismatch,
+
+    /// Transfer paused cleanly (or interrupted after durable checkpoint) and eligible for resume.
+    #[error("transfer {transfer_id} paused cleanly: {reason}")]
+    TransferPaused {
+        /// Transfer identifier eligible for resume.
+        transfer_id: TransferId,
+        /// Human-readable pause reason.
+        reason: String,
+    },
+
+    /// Remote peer failed to report `TransferComplete` or reported structured transfer failure.
+    #[error("transfer failed ({code}, retryable={retryable}): {message}")]
+    TransferFailed {
+        /// Protocol error classification.
+        code: String,
+        /// Whether resume is possible after resolving transient issues.
+        retryable: bool,
+        /// Diagnostic detail.
+        message: String,
+    },
+
+    /// Local sender source file was modified, truncated, or removed before/during transfer.
+    #[error("sender source file changed or unreadable: {0}")]
+    SourceFileChanged(String),
+
+    /// QUIC stream read failure during data-plane transfer.
+    #[error("QUIC stream read error: {0}")]
+    StreamRead(#[from] quinn::ReadError),
 }

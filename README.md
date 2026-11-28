@@ -4,7 +4,7 @@
 
 MeshDrop is an open-source, peer-to-peer file-sharing application that transfers files directly between nearby devices over the local network without uploading them to a central cloud service.
 
-> **Project Status:** Phase 1.6 Complete (Architecture Freeze — Ready for Phase 2 Approval) — Hardened QUIC + TLS 1.3 mTLS transport with safe-by-default bounded orchestration, single-reader cancellation-safe CLI approval, explicit capability negotiation, `MDCO-v1` deterministic offer digests, pure `Transfer` state machine, and finalized Phase 2 storage/protocol contracts. File payload streaming begins upon approval of Phase 2.
+> **Project Status:** Phase 2 Complete (Production File-Transfer Engine Ready for Phase 3 Approval) — Peer-to-peer chunked multi-file transfers over QUIC + TLS 1.3 mTLS (`Protocol v1.1`) with per-chunk and whole-file BLAKE3 verification, `#![forbid(unsafe_code)]` handle-relative storage safety (`cap-std` + `fs4`), batched durability checkpoints, non-overwriting atomic commits, cross-process pause/resume (`meshdrop-cli`), and release-mode empirical performance tuning (`<= 16 MB` peak RAM on 1 GB transfers). Phase 3 (QR Pairing & Trust Store) begins upon explicit approval.
 
 ---
 
@@ -18,16 +18,15 @@ Most convenient cross-device file-sharing tools either route data through remote
 
 ## Features
 
-### Implemented (Phase 1)
-- Encrypted QUIC transport (`quinn`) with mandatory TLS 1.3 mutual authentication (`rustls`)
-- Out-of-band certificate fingerprint pinning (`DeviceId` = BLAKE3-256 of X.509 DER)
-- Bounded length-prefixed CBOR wire protocol (`ClientHello`, `ServerHello`, `TransferOffer`, `TransferAccept`, `TransferReject`, `Ping`, `Pong`, `Error`)
-- Strict path-traversal and metadata validation
-- Independent `meshdrop-cli` (`keygen`, `receive`, `send`) verified across two OS processes
+### Implemented (Phase 1–2)
+- Encrypted QUIC transport (`quinn`) with mandatory TLS 1.3 mutual authentication (`rustls`, ALPN `meshdrop/1`) and X.509 BLAKE3 fingerprint pinning
+- Deterministic `MDCO-v1` offer digests, `Transfer` state machine, and explicit capability negotiation (`Protocol v1.0` control + `v1.1` data plane)
+- Chunked unidirectional QUIC file streams (`MDF1`/`MDC1`/`MDE1`), bounded concurrency (up to `4` parallel file streams), and `O(1)` double-buffered chunk pipelines
+- Handle-relative, symlink/junction-safe `meshdrop-storage` engine (`cap-std` + `fs4`), batched `sync_all()` + BLAKE3-verified `manifest.cbor` durability, and non-overwriting atomic commits (`file (1).ext`)
+- Full pause, abrupt-disconnect, and process-restart resume using receiver verified-chunk bitmaps and `SenderStateStore` (`<transfer_id>.sender.cbor`)
+- Standalone `meshdrop-cli` (`keygen`, `receive`, `send --file ...`, `resume --transfer-id ...`) with live progress/throughput/ETA reporting and Ctrl+C clean pause
 
-### Planned (Phases 2–9)
-- Chunked multi-file and large-file transfers with per-chunk and whole-file BLAKE3 verification (Phase 2)
-- Pause, resume, `.meshdrop.tmp` staging, and atomic commits (Phase 2)
+### Planned (Phases 3–9)
 - QR-code pairing, persistent trusted devices, and revocation (Phase 3)
 - Native Kotlin / Jetpack Compose Android app via UniFFI (Phase 4)
 - Automatic nearby device discovery via mDNS / Android NSD (Phase 5)
@@ -55,12 +54,12 @@ MeshDrop/
 ├── android/          # Native Kotlin/Compose Android app (Phase 4+)
 ├── rust/             # Shared Rust engine (Cargo workspace)
 │   └── crates/
-│       ├── meshdrop-core       # Domain types, validation, errors (Phase 1)
-│       ├── meshdrop-protocol   # CBOR control messages & bounded framing (Phase 1)
-│       ├── meshdrop-transport  # Quinn QUIC + rustls TLS 1.3 mTLS (Phase 1)
-│       ├── meshdrop-storage    # Chunked file I/O & BLAKE3 (Phase 2 stub)
+│       ├── meshdrop-core       # Domain types, Transfer state machine, chunks/bitmaps, MDCO-v1 (Phase 1–2)
+│       ├── meshdrop-protocol   # CBOR control (v1.1) & binary data-plane MDF1/MDC1/MDE1 (Phase 1–2)
+│       ├── meshdrop-transport  # Quinn QUIC + rustls TLS 1.3 mTLS & Phase 2 transfer engine (Phase 1–2)
+│       ├── meshdrop-storage    # Zero-unsafe cap-std/fs4 staging, manifests, BLAKE3 commit (Phase 2)
 │       ├── meshdrop-ffi        # UniFFI bindings (Phase 4 stub)
-│       └── meshdrop-cli        # Standalone CLI keygen/receive/send (Phase 1)
+│       └── meshdrop-cli        # Standalone CLI keygen/receive/send/resume (Phase 1–2)
 ├── docs/             # Architecture, protocol, security, threat model, ADRs, logs
 ├── infrastructure/   # CI/CD helpers (future)
 └── scripts/          # Build and verification scripts
@@ -90,11 +89,14 @@ cargo build --release -p meshdrop-cli
 .\target\release\meshdrop-cli.exe keygen --cert receiver.crt --key receiver.key --name "Receiver"
 .\target\release\meshdrop-cli.exe keygen --cert sender.crt --key sender.key --name "Sender"
 
-# 2. Terminal 1 — Start receiver
-.\target\release\meshdrop-cli.exe receive --bind 0.0.0.0:4242 --cert receiver.crt --key receiver.key
+# 2. Terminal 1 — Start receiver storing accepted transfers into .\received
+.\target\release\meshdrop-cli.exe receive --bind 0.0.0.0:4242 --cert receiver.crt --key receiver.key --destination .\received
 
-# 3. Terminal 2 — Connect sender (using Receiver's printed fingerprint)
-.\target\release\meshdrop-cli.exe send --connect 127.0.0.1:4242 --cert sender.crt --key sender.key --peer-fingerprint <RECEIVER_FINGERPRINT> --ping
+# 3. Terminal 2 — Send one or more files (using Receiver's printed fingerprint)
+.\target\release\meshdrop-cli.exe send --connect 127.0.0.1:4242 --cert sender.crt --key sender.key --peer-fingerprint <RECEIVER_FINGERPRINT> --file .\movie.mp4 --file .\notes.txt
+
+# 4. If paused (Ctrl+C) or interrupted mid-transfer, resume from missing chunks cleanly
+.\target\release\meshdrop-cli.exe resume --connect 127.0.0.1:4242 --cert sender.crt --key sender.key --transfer-id <TRANSFER_ID_HEX>
 ```
 
 ## Documentation

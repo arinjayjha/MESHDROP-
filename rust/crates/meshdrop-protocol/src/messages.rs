@@ -3,8 +3,9 @@
 use std::collections::HashSet;
 
 use meshdrop_core::{
-    canonical_offer_digest, portable_collision_key, DeviceId, DeviceInfo, FileMetadata,
-    NegotiatedCapabilities, PeerCapabilities, ProtocolVersion, TransferId,
+    canonical_file_entries, canonical_offer_digest, validate_chunk_size, ChunkBitmap, DeviceId,
+    DeviceInfo, FileId, FileMetadata, FileResumeState, NegotiatedCapabilities, PeerCapabilities,
+    ProtocolVersion, TransferId, DEFAULT_CHUNK_SIZE_BYTES, MAX_MANIFEST_SIZE_BYTES,
 };
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +16,10 @@ pub const MAX_FILES_PER_OFFER: usize = 1_024;
 
 /// Maximum UTF-8 byte length for optional reason/note strings.
 pub const MAX_NOTE_LEN: usize = 512;
+
+const fn default_chunk_size() -> u32 {
+    DEFAULT_CHUNK_SIZE_BYTES
+}
 
 /// Top-level envelope for all MeshDrop control-stream messages.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +34,20 @@ pub enum ControlMessage {
     TransferAccept(TransferAccept),
     /// Rejection of a previously received [`TransferOffer`].
     TransferReject(TransferReject),
+    /// Request to resume a previously interrupted transfer bound to `(transfer_id, canonical_offer_digest)`.
+    TransferResumeRequest(TransferResumeRequest),
+    /// Receiver response detailing whether resume is possible and verified-chunk bitmaps per file.
+    TransferResumeResponse(TransferResumeResponse),
+    /// Receiver checkpoint progress notification reporting durably verified bytes/chunks.
+    TransferProgress(TransferProgress),
+    /// Clean pause notification stopping data streams while preserving staging state.
+    TransferPause(TransferPause),
+    /// Permanent transfer cancellation notification triggering staging cleanup.
+    TransferCancel(TransferCancel),
+    /// Terminal completion notification emitted only after whole-file verification and atomic finalization.
+    TransferComplete(TransferComplete),
+    /// Structured transfer-level failure notification distinguishing retryable vs fatal failures.
+    TransferFailure(TransferFailure),
     /// Keepalive / round-trip latency probe.
     Ping(Ping),
     /// Response to [`Ping`], echoing its nonce.
@@ -47,6 +66,13 @@ impl ControlMessage {
             Self::TransferOffer(_) => "TransferOffer",
             Self::TransferAccept(_) => "TransferAccept",
             Self::TransferReject(_) => "TransferReject",
+            Self::TransferResumeRequest(_) => "TransferResumeRequest",
+            Self::TransferResumeResponse(_) => "TransferResumeResponse",
+            Self::TransferProgress(_) => "TransferProgress",
+            Self::TransferPause(_) => "TransferPause",
+            Self::TransferCancel(_) => "TransferCancel",
+            Self::TransferComplete(_) => "TransferComplete",
+            Self::TransferFailure(_) => "TransferFailure",
             Self::Ping(_) => "Ping",
             Self::Pong(_) => "Pong",
             Self::Error(_) => "ProtocolError",
@@ -62,8 +88,16 @@ impl ControlMessage {
             Self::ClientHello(msg) => msg.validate(),
             Self::ServerHello(msg) => msg.validate(),
             Self::TransferOffer(msg) => msg.validate(),
-            Self::TransferAccept(_) | Self::Ping(_) | Self::Pong(_) => Ok(()),
+            Self::TransferAccept(msg) => msg.validate(),
             Self::TransferReject(msg) => msg.validate(),
+            Self::TransferResumeRequest(_) => Ok(()),
+            Self::TransferResumeResponse(msg) => msg.validate(),
+            Self::TransferProgress(_) => Ok(()),
+            Self::TransferPause(msg) => msg.validate(),
+            Self::TransferCancel(msg) => msg.validate(),
+            Self::TransferComplete(msg) => msg.validate(),
+            Self::TransferFailure(msg) => msg.validate(),
+            Self::Ping(_) | Self::Pong(_) => Ok(()),
             Self::Error(msg) => msg.validate(),
         }
     }
@@ -156,50 +190,27 @@ pub struct TransferOffer {
     pub total_size_bytes: u64,
     /// Optional user-provided note or label (excluded from canonical offer digest).
     pub note: Option<String>,
+    /// Optional sender-requested chunk size (excluded from `MDCO-v1` offer digest).
+    #[serde(default)]
+    pub preferred_chunk_size_bytes: Option<u32>,
 }
 
 impl TransferOffer {
-    /// Validates file list non-emptiness, path safety, collision uniqueness, and total-byte consistency.
+    /// Validates file list non-emptiness, path safety, collision uniqueness, chunk preference,
+    /// and total-byte consistency.
     ///
     /// # Errors
     /// Returns [`ProtocolError`] if `files` is empty, oversized, contains unsafe or colliding
-    /// paths, overflows `u64`, or disagrees with `total_size_bytes`.
+    /// paths, overflows `u64`, disagrees with `total_size_bytes`, or specifies an invalid chunk size.
     pub fn validate(&self) -> Result<(), ProtocolError> {
-        if self.files.is_empty() {
-            return Err(ProtocolError::InvalidMessage(
-                "TransferOffer must contain at least one file".to_string(),
-            ));
-        }
-        if self.files.len() > MAX_FILES_PER_OFFER {
-            return Err(ProtocolError::InvalidMessage(format!(
-                "TransferOffer file count {} exceeds maximum {MAX_FILES_PER_OFFER}",
-                self.files.len()
-            )));
-        }
-
-        let mut computed_total: u64 = 0;
-        let mut seen_paths = HashSet::with_capacity(self.files.len());
-        for file in &self.files {
-            file.validate()?;
-            let key = portable_collision_key(&file.relative_path);
-            if !seen_paths.insert(key) {
-                return Err(ProtocolError::InvalidMessage(format!(
-                    "TransferOffer contains duplicate or case/Unicode-colliding path '{}'",
-                    file.relative_path
-                )));
-            }
-            computed_total = computed_total.checked_add(file.size_bytes).ok_or_else(|| {
-                ProtocolError::InvalidMessage("total file size overflows u64".to_string())
+        let _entries =
+            canonical_file_entries(&self.files, self.total_size_bytes).map_err(|e| match e {
+                meshdrop_core::CoreError::InvalidFileMetadata(_) => ProtocolError::Core(e),
+                other => ProtocolError::InvalidMessage(other.to_string()),
             })?;
+        if let Some(chunk_size) = self.preferred_chunk_size_bytes {
+            validate_chunk_size(chunk_size)?;
         }
-
-        if computed_total != self.total_size_bytes {
-            return Err(ProtocolError::InvalidMessage(format!(
-                "declared total_size_bytes ({}) does not match sum of file sizes ({computed_total})",
-                self.total_size_bytes
-            )));
-        }
-
         validate_optional_text("note", self.note.as_deref())?;
         Ok(())
     }
@@ -226,6 +237,20 @@ impl TransferOffer {
 pub struct TransferAccept {
     /// Identifier of the accepted transfer session.
     pub transfer_id: TransferId,
+    /// Exact negotiated chunk size locked for this transfer's data streams.
+    #[serde(default = "default_chunk_size")]
+    pub chunk_size_bytes: u32,
+}
+
+impl TransferAccept {
+    /// Validates `chunk_size_bytes` against protocol chunk bounds and alignment.
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError::Core`] if `chunk_size_bytes` is invalid.
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        validate_chunk_size(self.chunk_size_bytes)?;
+        Ok(())
+    }
 }
 
 /// Rejection response for a [`TransferOffer`].
@@ -244,6 +269,199 @@ impl TransferReject {
     /// Returns [`ProtocolError`] if `reason` exceeds limits or contains control characters.
     pub fn validate(&self) -> Result<(), ProtocolError> {
         validate_optional_text("reason", self.reason.as_deref())
+    }
+}
+
+/// Request from sender to resume an interrupted or paused transfer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferResumeRequest {
+    /// Original transfer identifier assigned in `TransferOffer`.
+    pub transfer_id: TransferId,
+    /// Authenticated sender device ID (must match TLS certificate).
+    pub sender_device_id: DeviceId,
+    /// Deterministic `MDCO-v1` BLAKE3 digest of the original offer.
+    pub canonical_offer_digest: [u8; 32],
+    /// Protocol version used when `canonical_offer_digest` was computed.
+    pub protocol_version: ProtocolVersion,
+}
+
+/// Receiver response to [`TransferResumeRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferResumeResponse {
+    /// Transfer identifier echoed from request.
+    pub transfer_id: TransferId,
+    /// Canonical offer digest bound to this transfer.
+    pub canonical_offer_digest: [u8; 32],
+    /// Whether the receiver validated staging state and agrees to resume.
+    pub resumable: bool,
+    /// Locked chunk size from the manifest (`Some` when `resumable == true`).
+    pub chunk_size_bytes: Option<u32>,
+    /// Verified chunk state for every canonical file (`non-empty` when `resumable == true`).
+    pub files: Vec<FileResumeState>,
+    /// Optional human-readable diagnostic reason when `resumable == false`.
+    pub reason: Option<String>,
+}
+
+impl TransferResumeResponse {
+    /// Validates resume response consistency, file count, duplicate IDs, and bitmaps.
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError`] if invariants fail or bitmaps are invalid/oversized.
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        validate_optional_text("reason", self.reason.as_deref())?;
+        if self.resumable {
+            if self.reason.is_some() {
+                return Err(ProtocolError::InvalidMessage(
+                    "resumable TransferResumeResponse must not carry rejection reason".to_string(),
+                ));
+            }
+            let chunk_size = self.chunk_size_bytes.ok_or_else(|| {
+                ProtocolError::InvalidMessage(
+                    "resumable TransferResumeResponse must specify chunk_size_bytes".to_string(),
+                )
+            })?;
+            validate_chunk_size(chunk_size)?;
+            if self.files.is_empty() || self.files.len() > MAX_FILES_PER_OFFER {
+                return Err(ProtocolError::InvalidMessage(format!(
+                    "resumable TransferResumeResponse files length {} outside 1..={MAX_FILES_PER_OFFER}",
+                    self.files.len()
+                )));
+            }
+            let mut seen_ids = HashSet::with_capacity(self.files.len());
+            let mut total_bitmap_bytes: usize = 0;
+            for file in &self.files {
+                if !seen_ids.insert(file.file_id) {
+                    return Err(ProtocolError::InvalidMessage(format!(
+                        "duplicate file_id {} in TransferResumeResponse",
+                        file.file_id
+                    )));
+                }
+                total_bitmap_bytes = total_bitmap_bytes
+                    .checked_add(file.verified_bitmap.len())
+                    .ok_or_else(|| {
+                        ProtocolError::InvalidMessage("bitmap length sum overflows".to_string())
+                    })?;
+                if total_bitmap_bytes > MAX_MANIFEST_SIZE_BYTES {
+                    return Err(ProtocolError::InvalidMessage(format!(
+                        "aggregate resume bitmap size {total_bitmap_bytes} exceeds maximum {MAX_MANIFEST_SIZE_BYTES}"
+                    )));
+                }
+                let _ = ChunkBitmap::from_bytes(file.chunk_count, file.verified_bitmap.clone())?;
+            }
+        } else {
+            if self.chunk_size_bytes.is_some() || !self.files.is_empty() {
+                return Err(ProtocolError::InvalidMessage(
+                    "non-resumable TransferResumeResponse must omit chunk_size_bytes and files"
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Durable progress checkpoint reported by the receiver on the control stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferProgress {
+    /// Active transfer session identifier.
+    pub transfer_id: TransferId,
+    /// Canonical file index this checkpoint covers.
+    pub file_id: FileId,
+    /// Number of durably verified chunks persisted for `file_id`.
+    pub verified_chunks: u64,
+    /// Number of durably verified bytes persisted for `file_id`.
+    pub verified_bytes: u64,
+    /// Aggregate durably verified bytes across all files in this transfer.
+    pub total_transfer_verified_bytes: u64,
+}
+
+/// Notification requesting clean pause while preserving durable partial staging state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferPause {
+    /// Active transfer session identifier.
+    pub transfer_id: TransferId,
+    /// Optional reason describing why the transfer was paused.
+    pub reason: Option<String>,
+}
+
+impl TransferPause {
+    /// Validates optional pause reason text.
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError`] if `reason` exceeds bounds or contains control characters.
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        validate_optional_text("reason", self.reason.as_deref())
+    }
+}
+
+/// Notification cancelling the transfer permanently and deleting partial staging state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferCancel {
+    /// Active transfer session identifier.
+    pub transfer_id: TransferId,
+    /// Optional reason describing cancellation.
+    pub reason: Option<String>,
+}
+
+impl TransferCancel {
+    /// Validates optional cancel reason text.
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError`] if `reason` exceeds bounds or contains control characters.
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        validate_optional_text("reason", self.reason.as_deref())
+    }
+}
+
+/// Terminal completion confirmation sent only after whole-file verification & atomic finalization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferComplete {
+    /// Completed transfer identifier.
+    pub transfer_id: TransferId,
+    /// Number of finalized and verified files.
+    pub verified_files: u32,
+    /// Aggregate verified byte count committed to destination storage.
+    pub total_bytes_verified: u64,
+}
+
+impl TransferComplete {
+    /// Validates file counts against protocol bounds.
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError::InvalidMessage`] if `verified_files` is `0` or exceeds `MAX_FILES_PER_OFFER`.
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if self.verified_files == 0 || (self.verified_files as usize) > MAX_FILES_PER_OFFER {
+            return Err(ProtocolError::InvalidMessage(format!(
+                "TransferComplete.verified_files {} outside 1..={MAX_FILES_PER_OFFER}",
+                self.verified_files
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Structured transfer-level failure reported over the control stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferFailure {
+    /// Failing transfer session identifier.
+    pub transfer_id: TransferId,
+    /// Specific canonical file identifier if failure isolated to one file.
+    pub file_id: Option<FileId>,
+    /// Machine-readable protocol error classification.
+    pub code: ProtocolErrorCode,
+    /// Whether the sender may reconnect and attempt resume (`true` for transient errors).
+    pub retryable: bool,
+    /// Diagnostic explanation safe for logging/UI display.
+    pub message: String,
+}
+
+impl TransferFailure {
+    /// Validates diagnostic text length and safe character set.
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError`] if `message` is empty, oversized, or contains control characters.
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        validate_required_text("TransferFailure.message", &self.message)
     }
 }
 
@@ -288,6 +506,16 @@ pub enum ProtocolErrorCode {
     ResourceExhausted,
     /// Peer exceeded a protocol handshake or control-message deadline.
     SessionTimeout,
+    /// Chunk or whole-file cryptographic digest failed verification.
+    DigestMismatch,
+    /// Data stream header or chunk index/offset/length violated agreed geometry.
+    ChunkGeometryError,
+    /// Resume request rejected due to missing, expired, corrupt, or mismatched manifest.
+    ResumeRejected,
+    /// Storage backend failed (e.g., disk full, filesystem containment, or write failure).
+    StorageError,
+    /// Transfer cancelled cleanly by either peer.
+    TransferCancelled,
     /// Unspecified internal error.
     InternalError,
 }
@@ -307,18 +535,22 @@ impl ProtocolErrorMessage {
     /// # Errors
     /// Returns [`ProtocolError`] if `message` is empty, oversized, or contains control characters.
     pub fn validate(&self) -> Result<(), ProtocolError> {
-        if self.message.is_empty() || self.message.len() > MAX_NOTE_LEN {
-            return Err(ProtocolError::InvalidMessage(
-                "ProtocolErrorMessage.message must be 1..=512 bytes".to_string(),
-            ));
-        }
-        if self.message.chars().any(char::is_control) {
-            return Err(ProtocolError::InvalidMessage(
-                "ProtocolErrorMessage.message contains control characters".to_string(),
-            ));
-        }
-        Ok(())
+        validate_required_text("ProtocolErrorMessage.message", &self.message)
     }
+}
+
+fn validate_required_text(field: &str, text: &str) -> Result<(), ProtocolError> {
+    if text.is_empty() || text.len() > MAX_NOTE_LEN {
+        return Err(ProtocolError::InvalidMessage(format!(
+            "{field} must be 1..={MAX_NOTE_LEN} bytes"
+        )));
+    }
+    if text.chars().any(char::is_control) {
+        return Err(ProtocolError::InvalidMessage(format!(
+            "{field} contains control characters"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_optional_text(field: &str, value: Option<&str>) -> Result<(), ProtocolError> {

@@ -164,7 +164,7 @@ Phase 1.5 — Engineering Hardening & Phase 2 Design
 - Implement `meshdrop-storage`, Phase 2 data streams, resume negotiation, and chunk-size benchmarks in Phase 2.
 
 ### 10. Next Objective
-- **Phase 2 — File Transfer Engine** (awaiting explicit user approval).
+- **Phase 2 — File Transfer Engine** (completed in Session 5).
 
 ---
 
@@ -221,4 +221,67 @@ Phase 1.6 — Final Engineering Hardening & Architecture Freeze
 - Implement `meshdrop-storage`, Phase 2 unidirectional file data streams, resume negotiation, and chunk-size benchmarks upon Phase 2 approval.
 
 ### 10. Next Objective
-- **Phase 2 — File Transfer Engine** (awaiting explicit user approval).
+- **Phase 2 — File Transfer Engine** (completed in Session 5 below).
+
+---
+
+## Session 5 — 2026-11-28 (Phase 2: Production-Grade File Transfer Engine)
+
+### 1. Date
+2026-11-28
+
+### 2. Phase
+Phase 2 — Production-Grade File Transfer Engine
+
+### 3. Features Implemented
+- **Milestone 2A (`meshdrop-core`, `meshdrop-protocol`):** Added `ProtocolVersion::V1_1`, `PeerCapabilities::phase2_default()`, `FileId`, `ChunkGeometry`, `ChunkBitmap`, `FileResumeStatus`, `FileResumeState`, `TransferResourceLimits`, `ProgressMetrics`, `validate_flat_filename()`, `serde_bytes_compact`, Phase 2 control messages (`TransferResumeRequest`/`Response`, `TransferProgress`, `TransferPause`, `TransferCancel`, `TransferComplete`, `TransferFailure`), `MAX_FRAME_SIZE = 2 MiB`, and binary data-plane stream framing (`MDF1`/`MDC1`/`MDE1`).
+- **Milestone 2B (`meshdrop-storage`):** Implemented `VerifiedDestination` (`cap-std` + Windows `FILE_FLAG_OPEN_REPARSE_POINT` NTFS junction checks), `fs4` exclusive locking (`manifest.lock`), BLAKE3-verified `manifest.cbor` durability checkpoints (`DEFAULT_DURABILITY_CHECKPOINT_CHUNKS = 16`), 7-point `FaultPoint` crash testing, non-overwriting atomic commits (`hard_link` + `create_new` fallback + Windows sharing-violation retries), stale directory cleanup, and `SenderStateStore` restart verification.
+- **Milestones 2C–2F (`meshdrop-transport`):** Implemented `MeshDropServer::bind_phase2`, `serve_transfers`, `ManagedPeerSession::handle_transfer`, `MeshDropClient::bind_phase2`, `PeerConnection::{send_files, resume_transfer}`, `TransferControlHandle` pause/cancel, bounded double-buffered `O(1)` streaming sender pipeline, single-owner `spawn_blocking` storage actor receiver, graceful `send_terminal_and_drain`, `drain_sessions`, and adversarial wire fault tests.
+- **Milestone 2G (`meshdrop-cli`):** Added `receive --destination --chunk-size --max-concurrent-streams --headroom-bytes --metadata-only`, multi-file `send --file ... --chunk-size --state-dir`, `resume --transfer-id`, live progress/throughput/ETA reporting, Ctrl+C clean pause/checkpoint preservation, and multi-process E2E tests including live `kill()` + resume recovery across OS processes.
+- **Release Benchmarks (`phase2_benchmark` & dual-process CLI profiling):** Benchmarked `10 MB`, `100 MB`, and `1024 MB` across `64 KiB`, `256 KiB`, `1 MiB`, and `4 MiB` chunks, multi-stream scaling (`1/2/4`), resume recovery latency, and per-process peak working-set RAM/CPU (`docs/PERFORMANCE.md`).
+
+### 4. Files Created or Modified
+- Created:
+  - `rust/crates/meshdrop-core/src/chunk.rs`
+  - `rust/crates/meshdrop-protocol/src/data_plane.rs`
+  - `rust/crates/meshdrop-storage/src/{fs_safety.rs,manifest.rs,engine.rs,sender_state.rs}`
+  - `rust/crates/meshdrop-storage/tests/storage_tests.rs`
+  - `rust/crates/meshdrop-transport/src/transfer.rs`
+  - `rust/crates/meshdrop-transport/tests/transfer_integration.rs`
+  - `rust/crates/meshdrop-transport/examples/phase2_benchmark.rs`
+  - `docs/decisions/ADR-0007-phase2-transfer-engine-storage-and-concurrency.md`
+- Modified:
+  - `rust/Cargo.toml` (added `cap-std = "4.0"`, `fs4 = "1.1"`)
+  - `rust/crates/meshdrop-core/src/{lib.rs,error.rs,types.rs,capabilities.rs}`
+  - `rust/crates/meshdrop-protocol/{src/{lib.rs,error.rs,codec.rs,messages.rs}}`
+  - `rust/crates/meshdrop-storage/{Cargo.toml,src/{lib.rs,error.rs}}`
+  - `rust/crates/meshdrop-transport/{Cargo.toml,src/{lib.rs,error.rs,session.rs,transport.rs}}`
+  - `rust/crates/meshdrop-cli/{Cargo.toml,src/main.rs,tests/cli_e2e.rs}`
+  - `README.md`, `docs/{README.md,ARCHITECTURE.md,SYSTEM_DESIGN.md,PROTOCOL.md,SECURITY.md,THREAT_MODEL.md,TESTING.md,PERFORMANCE.md,ROADMAP.md,CHANGELOG.md,DEVELOPMENT_LOG.md}`
+
+### 5. Technical Decisions
+- Documented in `ADR-0007`: binary `MDF1`/`MDC1`/`MDE1` data plane, zero-`unsafe` `cap-std` + `fs4` + `FILE_FLAG_OPEN_REPARSE_POINT` storage containment, non-overwriting `hard_link`/`create_new` commit, single-owner `spawn_blocking` storage actor + double-buffered pipeline, and empirical justification of `256 KiB` default chunk size.
+
+### 6. Problems Encountered & Fixed
+- Preserved `#![forbid(unsafe_code)]` cleanly across Windows NTFS junction defense and exclusive directory locking via `cap-std` + `fs4` + safe `OpenOptionsExt`.
+- Avoided CBOR integer-array serialization bloat on 16,384 chunk hashes via `serde_bytes_compact`.
+- Fixed Windows handle teardown order so `open_staging_files`, `lock_file`, and `transfer_dir` handles drop strictly prior to removing staging directories.
+- Resolved `max_sessions` early `shutdown_grace_period` abort in `serve`/`serve_transfers` via `drain_sessions`, added `send_terminal_and_drain` to avoid QUIC `ApplicationClosed` race on `TransferComplete`/`TransferPause`, handled late `LocalControlCommand::Pause` vs `TransferComplete` races, and fixed a reused cancelled `ShutdownSignal` in the corrupt-manifest resume test.
+
+### 7. Tests Performed
+- `cargo fmt --all -- --check`
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+- `cargo test --workspace --all-targets`
+- Release benchmarks: `phase2_benchmark --release` (`micro`, `matrix`, `concurrent`, `resume`) and dual-process `meshdrop-cli --release` RSS/CPU runs.
+
+### 8. Test Results
+- `cargo fmt --all -- --check`: **PASS**
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings`: **PASS (0 warnings)**
+- `cargo test --workspace --all-targets`: **PASS — 78/78 tests** (`meshdrop-core`: 25, `meshdrop-protocol`: 9, `meshdrop-storage`: 9, `meshdrop-transport`: 19 QUIC + 5 transfer, `meshdrop-cli`: 6 unit + 5 E2E).
+- Release loopback benchmarks (`i5-1235U`, NVMe SSD): `100 MB @ 256 KiB` median `74.51 MB/s`; `1024 MB` median `74.17 MB/s` (`256 KiB`), `100.97 MB/s` (`1024 KiB`), `126.04 MB/s` (`4096 KiB`); CLI-to-CLI `1024 MB` wall `7.36 s` (`139.14 MB/s`, `154.18 MB/s` in-transfer @ `1 MiB`) using `11.67–15.88 MB` peak RAM per process.
+
+### 9. Remaining Tasks
+- Physical two-device Android/desktop Wi-Fi benchmarks and runtime Linux/Android `openat` tests (Phases 4–7).
+
+### 10. Next Objective
+- **Phase 3 — Secure Device Pairing** (awaiting explicit user approval before starting).

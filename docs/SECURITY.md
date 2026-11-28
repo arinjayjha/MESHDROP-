@@ -1,7 +1,7 @@
 # MeshDrop Security Architecture
 
-**Status:** Phase 1.6 (Hardening Complete; Ready for Phase 2)  
-**Last Updated:** 2026-11-27
+**Status:** Phase 2 Complete (Transport, Data Plane, Storage Engine & CLI Controls Implemented)  
+**Last Updated:** 2026-11-28
 
 ---
 
@@ -26,15 +26,18 @@
 
 ---
 
-## 3. Designed Controls (Phase 2 — Not Yet Implemented)
+## 3. Implemented Phase 2 Storage & Data-Plane Controls
 
-- **Handle-Relative, No-Follow Storage Containment:** `openat` + `O_NOFOLLOW` on POSIX (`openat2` `RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH` where available) and Win32 `CreateFileW` (`FILE_FLAG_OPEN_REPARSE_POINT`) + `FILE_ATTRIBUTE_REPARSE_POINT` checks on Windows NTFS to eliminate `canonicalize()`-then-write TOCTOU races ([`docs/SYSTEM_DESIGN.md`](SYSTEM_DESIGN.md)).
+- **Handle-Relative, No-Follow Storage Containment (`meshdrop-storage`):**
+  - Uses `cap-std` (`openat2` `RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH` / `openat` `O_NOFOLLOW` on POSIX; handle-relative traversal on Windows) plus explicit `FILE_FLAG_OPEN_REPARSE_POINT` handle verification (`FILE_ATTRIBUTE_REPARSE_POINT == 0`) on Windows NTFS so neither `dest_root` nor `.meshdrop-staging` nor destination targets can be redirected via symlinks or junctions while keeping `#![forbid(unsafe_code)]` workspace-wide.
+- **Tamper-Evident Manifests, Resume Binding & Source Verification:** `manifest.cbor` verifies `payload_blake3` and `MDCO-v1` `canonical_offer_digest`, locks transfers via `fs4::FileExt::try_lock`, and re-hashes every claimed chunk on resume before trusting partial state. On sender resume, `verify_sender_sources_unchanged` streams source files cleanly (64 KiB buffer) and rejects modified sources before sending missing chunks.
+- **Pre-Allocation Stream & Frame Bounds (`meshdrop-protocol` / `meshdrop-transport`):** Validates `FileStreamHeader` (`MDF1`), `ChunkFrameHeader` (`MDC1`), `StreamTrailer` (`MDE1`), `ChunkGeometry`, `payload_len <= chunk_size`, monotonic chunks, whole-file BLAKE3 before atomic non-overwriting commit, transfer inactivity deadlines (`30s`), and bounded buffered chunk memory (`32 MiB`).
 - **Phase 3 Identity (Planned):** Hardware-backed Android Keystore protection, QR pairing with ephemeral nonces, and revocable trust store.
 
 ---
 
-## 4. Known Security Limitations (Phase 1.6)
+## 4. Known Security Limitations (Post-Phase 2)
 
 - **Windows Key File ACLs:** `0600` is enforced on Unix; Windows relies on user-directory inherited ACLs.
 - **Per-IP Unauthenticated Floods:** `AdmissionController` bounds pending TLS handshakes globally (`32`), without per-source-IP UDP rate-limiting yet.
-- **OS-Level Symlink / Junction Enforcement:** Pending Phase 2 `meshdrop-storage` implementation.
+- **Linux/Android Symlink Paths at Runtime:** Compile-time and architectural guarantees (`cap-std` + `openat`/`O_NOFOLLOW`) are ready, with Windows NTFS junctions empirically tested here; physical Android/Linux storage tests run during Phases 4–7.

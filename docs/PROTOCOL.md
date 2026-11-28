@@ -1,115 +1,119 @@
 # MeshDrop Wire Protocol Specification
 
-**Current Implemented Version:** `1.0` (Phase 1 / 1.5 / 1.6 Control Plane)  
-**Target Phase 2 Extension:** `1.1` (Designed Below — **Not Yet Implemented**)  
+**Current Implemented Version:** `1.1` (Phase 2 Control + Data Plane; backward-compatible with `1.0` Control Plane)  
 **ALPN Identifier:** `meshdrop/1`  
-**Last Updated:** 2026-11-27
+**Last Updated:** 2026-11-28
 
 ---
 
 ## Implementation Status Legend
 
-- **Implemented & Tested (Phase 1–1.6):** Transport, CBOR `FrameCodec`, `ClientHello` / `ServerHello` with `PeerCapabilities` & `NegotiatedCapabilities`, `TransferOffer` / `TransferAccept` / `TransferReject`, `Ping` / `Pong`, `ProtocolErrorMessage`, `MDCO-v1` deterministic offer digest with golden vector, bounded deadlines, and identity binding.
-- **Designed (Phase 2 — Not Yet Implemented):** `TransferResumeRequest`, `TransferResumeResponse`, `TransferProgress`, `TransferCancel`, `TransferComplete`, `TransferFailure`, and unidirectional file data streams.
+- **Implemented & Tested (`1.0` Control Plane — Phase 1–1.6):** CBOR `FrameCodec`, `ClientHello` / `ServerHello` with `PeerCapabilities` & `NegotiatedCapabilities`, `TransferOffer` / `TransferAccept` / `TransferReject`, `Ping` / `Pong`, `ProtocolErrorMessage`, `MDCO-v1` deterministic offer digest with golden vector, bounded deadlines, and identity binding.
+- **Implemented & Tested (`1.1` Phase 2 Data-Plane & Resume Protocol — Milestone 2A):**
+  - Extended `ControlMessage` variants (`TransferResumeRequest`, `TransferResumeResponse`, `TransferProgress`, `TransferPause`, `TransferCancel`, `TransferComplete`, `TransferFailure`), `TransferOffer.preferred_chunk_size_bytes`, and `TransferAccept.chunk_size_bytes`.
+  - Binary unidirectional file stream framing (`MDF1` 64-byte `FileStreamHeader`, `MDC1` 76-byte `ChunkFrameHeader` + payload, `MDE1` 32-byte `StreamTrailer`) with pre-allocation geometry bounds and BLAKE3 verification (`meshdrop-protocol::data_plane`).
 
 ---
 
-## PART I — Implemented Control Protocol (Phase 1–1.6)
+## PART I — Transport & Control Protocol (`FrameCodec` + CBOR)
 
 ### 1. Transport & Framing
 - **Transport:** QUIC over UDP (`quinn`), encrypted with mandatory **TLS 1.3** (`rustls` + `ring`, ALPN `meshdrop/1`, TLS 1.2 disabled).
-- **Control Stream Framing:** 4-byte big-endian `u32` payload length (`1 ..= 1,048,576` bytes) checked **before** buffer allocation, followed by CBOR-encoded `ControlMessage`.
+- **Control Stream Framing:** 4-byte big-endian `u32` payload length (`1 ..= 2,097,152` bytes / `2 MiB`, aligned with `MAX_MANIFEST_SIZE_BYTES`) checked **before** buffer allocation, followed by CBOR-encoded `ControlMessage`.
 
-### 2. Capability Negotiation Model (Implemented & Tested)
+### 2. Capability Negotiation Model (`meshdrop-core::capabilities`)
 
 Both `ClientHello` and `ServerHello` carry `capabilities: PeerCapabilities`, and an accepted `ServerHello` carries `negotiated: Some(NegotiatedCapabilities)`.
 
 #### `PeerCapabilities` Fields
 | Field | Type | Bounds / Policy |
 | :--- | :--- | :--- |
-| `supported_versions` | `Vec<ProtocolVersion>` | `1..=16` entries; `ClientHello.version` must be present |
+| `supported_versions` | `Vec<ProtocolVersion>` | `1..=16` entries (`1.0`, `1.1`); `ClientHello.version` must be present |
 | `required_features` | `Vec<ProtocolFeature>` | `0..=16`, no duplicates; connection fails if peer lacks any |
 | `optional_features` | `Vec<ProtocolFeature>` | `0..=16`, no duplicates; enabled if both peers support |
-| `hash_algorithms` | `Vec<HashAlgorithm>` | `1..=16`, no duplicates (currently `HashAlgorithm::Blake3`) |
-| `min_chunk_size_bytes` | `u32` | `>= 65,536` (64 KiB) |
-| `max_chunk_size_bytes` | `u32` | `<= 4,194,304` (4 MiB), `>= min_chunk_size_bytes` |
+| `hash_algorithms` | `Vec<HashAlgorithm>` | `1..=16`, no duplicates (`HashAlgorithm::Blake3`) |
+| `min_chunk_size_bytes` | `u32` | `>= 65,536` (64 KiB), 4 KiB aligned |
+| `max_chunk_size_bytes` | `u32` | `<= 4,194,304` (4 MiB), `>= min_chunk_size_bytes`, 4 KiB aligned |
 | `max_files_per_transfer` | `u32` | `>= 1` (default `1,024`) |
-| `max_file_size_bytes` | `u64` | `>= 1` (provisional default `64 GiB`) |
-| `max_total_transfer_bytes` | `u64` | `>= max_file_size_bytes` (provisional default `256 GiB`) |
+| `max_file_size_bytes` | `u64` | `>= 1` (default `64 GiB`) |
+| `max_total_transfer_bytes` | `u64` | `>= max_file_size_bytes` (default `256 GiB`) |
 
 #### `ProtocolFeature` Variants
-- `ControlHandshakeV1` (Phase 1–1.6 control exchange)
-- `ChunkedTransferV1` (Phase 2 data-plane streaming — negotiated in capability model, streaming not yet implemented)
-- `ResumeBitmapV1` (Phase 2 resume negotiation — negotiated in capability model, resume not yet implemented)
+- `ControlHandshakeV1`: Authenticated QUIC + CBOR control handshake & transfer offers (`Phase 1+`)
+- `ChunkedTransferV1`: Unidirectional per-file `MDF1`/`MDC1`/`MDE1` chunked payload streaming (`Phase 2`)
+- `ResumeBitmapV1`: Durable LSB-first verified-chunk bitmap resume negotiation (`Phase 2`)
 
-#### Deterministic Intersection (`negotiate_capabilities(client, server)`)
-1. **Version:** Highest mutually present `ProtocolVersion` (fails with `NoCompatibleVersion` / `VersionMismatch` if none).
-2. **Mandatory Features:** Every item in `client.required_features` must be in `server.required_features ∪ server.optional_features` and vice versa (fails with `UnsupportedMandatoryCapability`).
-3. **Optional Features:** Sorted intersection (`BTreeSet`) of `client_all ∩ server_all`.
-4. **Hash Algorithm:** First algorithm in `client.hash_algorithms` present in `server.hash_algorithms` (fails with `IncompatibleTransferConfig` if disjoint).
-5. **Chunk Range:** `[max(c.min, s.min), min(c.max, s.max)]` (fails with `IncompatibleTransferConfig` if `min > max`).
-6. **Transfer Ceilings:** Element-wise `min(client_limit, server_limit)`.
-7. **Dual Verification:** Both receiver and sender execute `negotiate_capabilities()` independently; sender rejects `ServerHello` with `CapabilityNegotiationMismatch` if `server_hello.negotiated` disagrees.
+Phase 2 peers advertise `PeerCapabilities::phase2_default()` (`supported_versions = [1.0, 1.1]`, `required = [ControlHandshakeV1]`, `optional = [ChunkedTransferV1, ResumeBitmapV1]`), enabling automatic downgrade to `1.0` when interoperating with Phase 1-only peers.
 
 ---
 
-### 3. Deterministic Cross-Language Offer Digest (`MDCO-v1` — Implemented & Tested)
+### 3. Deterministic Cross-Language Offer Digest (`MDCO-v1`)
 
-Generic CBOR libraries across Rust (`ciborium`), Kotlin (`kotlinx-serialization-cbor`), and Swift do not guarantee identical map ordering, integer width compaction, or Unicode normalization. MeshDrop therefore separates:
-1. **Logical Offer (`TransferOffer`):** Wire CBOR message carrying transient `transfer_id`, `sender_device_id`, `files`, `total_size_bytes`, and optional `note`.
-2. **Canonical Serialized Bytes (`canonical_offer_bytes`):** Explicit big-endian, length-prefixed, domain-separated binary preimage (`MDCO-v1`).
-3. **Cryptographic Offer Digest (`canonical_offer_digest`):** `BLAKE3(canonical_offer_bytes) -> [u8; 32]`.
-
-#### Exact `MDCO-v1` Binary Layout (Cross-Language Contract)
-1. **Domain tag:** 18 ASCII bytes `"MESHDROP-OFFER-V1\0"` (`4d45534844524f502d4f464645522d563100`).
-2. **Protocol version (included):** `major: u16 BE` (2 bytes) + `minor: u16 BE` (2 bytes).
-3. **`sender_device_id` (included):** 32 raw bytes.
-4. **`total_size_bytes` (included):** `u64 BE` (8 bytes).
-5. **`file_count`:** `u32 BE` (4 bytes).
-6. **`files` array ordering:** Sorted ascending by raw UTF-8 byte order of **Unicode NFC-normalized** `relative_path`.
-7. **Per-file fields (fixed positional order — no maps):**
-   - `nfc(relative_path)`: `u32 BE byte_len` + UTF-8 bytes.
-   - `size_bytes`: `u64 BE` (8 bytes).
-   - `blake3_hash` (optional): `0x00` (1 byte) if `None`/`null`; `0x01` + 32 bytes if present.
-   - `mime_type` (optional): `0x00` (1 byte) if `None`/`null`; `0x01` + `u32 BE byte_len` + `nfc(mime_type)` UTF-8 bytes if present.
-8. **Explicitly excluded from digest:** `transfer_id` (transient session token), `note` (human UI comment), peer IP addresses, display names, and timestamps.
-9. **Null vs. omitted semantics:** Both omitted and null optional fields serialize identically as `0x00`.
-
-#### Golden Test Vector (Verified by `meshdrop_core::types::tests::canonical_offer_golden_vector`)
-- Inputs:
-  - `protocol_version`: `1.0` (`0001 0000`)
-  - `sender_device_id`: `[0x11; 32]`
-  - `files`: `[{ relative_path: "hello.txt", size_bytes: 5, blake3_hash: Some([0x22; 32]), mime_type: Some("text/plain") }]`
-  - `total_size_bytes`: `5`
-- Canonical byte length: **`135` bytes**
-- Hex canonical bytes:
-  `4d45534844524f502d4f464645522d5631000001000011111111111111111111111111111111111111111111111111111111111111110000000000000005000000010000000968656c6c6f2e7478740000000000000005012222222222222222222222222222222222222222222222222222222222222222010000000a746578742f706c61696e`
-- Expected BLAKE3-256 `canonical_offer_digest`:
-  `a2b6867571c3e0d812d34b33f964c832b8ff24e6399d1851caaa25d0d2742a3a`
+1. **Logical Offer (`TransferOffer`):** Wire CBOR message carrying transient `transfer_id`, `sender_device_id`, `files`, `total_size_bytes`, optional `note`, and optional `preferred_chunk_size_bytes`.
+2. **Canonical File Indexing (`FileId(u32)`):** Both peers call `meshdrop_core::canonical_file_entries()` which sorts `files` ascending by raw UTF-8 bytes of Unicode NFC-normalized `relative_path` and assigns `FileId(0), FileId(1), ...`.
+3. **Canonical Serialized Bytes (`canonical_offer_bytes`):**
+   - Domain tag: 18 ASCII bytes `"MESHDROP-OFFER-V1\0"`
+   - `protocol_version`: `major: u16 BE` + `minor: u16 BE`
+   - `sender_device_id`: 32 raw bytes
+   - `total_size_bytes`: `u64 BE`
+   - `file_count`: `u32 BE`
+   - Per canonically sorted file:
+     - `nfc(relative_path)`: `u32 BE byte_len` + UTF-8 bytes
+     - `size_bytes`: `u64 BE`
+     - `blake3_hash` (optional): `0x00` if `None`; `0x01` + 32 bytes if present
+     - `mime_type` (optional): `0x00` if `None`; `0x01` + `u32 BE byte_len` + `nfc(mime_type)` UTF-8 bytes if present
+4. **Excluded from `MDCO-v1` digest:** `transfer_id`, `note`, `preferred_chunk_size_bytes`, peer IP addresses, display names, timestamps.
+5. **Golden Test Vector (`canonical_offer_golden_vector`):**
+   - Inputs: `v1.0`, `sender=[0x11; 32]`, `hello.txt` (`5` bytes, hash `[0x22; 32]`, `"text/plain"`) -> **`135` bytes**, BLAKE3 `a2b6867571c3e0d812d34b33f964c832b8ff24e6399d1851caaa25d0d2742a3a`.
 
 ---
 
 ### 4. Implemented Control Messages & Error Codes
-- Implemented messages: `ClientHello`, `ServerHello`, `TransferOffer`, `TransferAccept`, `TransferReject`, `Ping`, `Pong`, `Error` (`ProtocolErrorMessage`).
-- Implemented `ProtocolErrorCode`: `VersionMismatch`, `UnsupportedCapability`, `IncompatibleConfig`, `UnexpectedMessage`, `InvalidMetadata`, `FrameTooLarge`, `MalformedMessage`, `IdentityMismatch`, `ResourceExhausted`, `SessionTimeout`, `InternalError`.
+- **`ControlMessage` variants:** `ClientHello`, `ServerHello`, `TransferOffer`, `TransferAccept`, `TransferReject`, `TransferResumeRequest`, `TransferResumeResponse`, `TransferProgress`, `TransferPause`, `TransferCancel`, `TransferComplete`, `TransferFailure`, `Ping`, `Pong`, `Error` (`ProtocolErrorMessage`).
+- **`ProtocolErrorCode` variants:** `VersionMismatch`, `UnsupportedCapability`, `IncompatibleConfig`, `UnexpectedMessage`, `InvalidMetadata`, `FrameTooLarge`, `MalformedMessage`, `IdentityMismatch`, `ResourceExhausted`, `SessionTimeout`, `DigestMismatch`, `ChunkGeometryError`, `ResumeRejected`, `StorageError`, `TransferCancelled`, `InternalError`.
 
 ---
 
-## PART II — Phase 2 File-Transfer Protocol Design (Designed — Not Yet Implemented)
+## PART II — Phase 2 Data-Plane & Resume Protocol (`meshdrop-protocol::data_plane`)
 
-### 5. Stream Architecture
-- **1 Bidirectional Control Stream (`open_bi`):** Negotiation, resume bitmaps, periodic `TransferProgress` checkpoints, `TransferCancel`, `TransferComplete`, and `TransferFailure`.
-- **1 Unidirectional Data Stream per File (`open_uni`, up to 4 concurrent files):** Carries `FileStreamHeader` (`magic="MDF1"`, `transfer_id`, `file_index` over canonical sorted `files`, `chunk_size_bytes`) followed by raw `ChunkFrame`s (`chunk_index: u64`, `offset_bytes: u64`, `payload_len: u32`, `chunk_blake3: [u8; 32]`, `payload`).
-- **Why not 1 QUIC stream per chunk?** Avoids 40,000+ QUIC stream allocations for multi-GB files and preserves sequential disk I/O locality while using per-file streams to prevent inter-file head-of-line blocking.
+### 5. QUIC Stream Architecture
+- **1 Bidirectional Control Stream (`open_bi`):** Handshake, `TransferOffer`/`TransferAccept` (locking exact `chunk_size_bytes`) or `TransferResumeRequest`/`TransferResumeResponse`, periodic `TransferProgress` durability checkpoints, `TransferPause`, `TransferCancel`, `TransferComplete`, and `TransferFailure`.
+- **Up to 4 Concurrent Unidirectional Data Streams per Transfer (`open_uni`):** One unidirectional stream per incomplete file (`FileId`) avoiding inter-file head-of-line blocking while bounded to prevent flash/disk thrashing.
 
-### 6. Planned Phase 2 Control Messages (Not Yet Implemented)
-- `TransferResumeRequest` (`transfer_id`, `canonical_offer_digest`)
-- `TransferResumeResponse` (`transfer_id`, `resumable`, per-file `{ file_index, chunk_size_bytes, verified_bitmap, state }`)
-- `TransferProgress` (`transfer_id`, `file_index`, `verified_bytes`, `verified_chunks`)
-- `TransferCancel` (`transfer_id`, `reason`)
-- `TransferComplete` (`transfer_id` — sent only after whole-file BLAKE3, `sync_all()`, and atomic finalization)
-- `TransferFailure` (`transfer_id`, `file_index?`, `code`, `retryable`, `message`)
+### 6. Exact Binary Data-Plane Layout (Big-Endian / Network Byte Order)
 
-### 7. Idempotency & Duplicate Handling
-- Transfers are keyed by `(authenticated_peer_device_id, transfer_id, canonical_offer_digest)`.
-- Duplicate `TransferOffer` from the same authenticated peer with matching digest returns the idempotent state instead of duplicating files; a mismatched digest with the same `transfer_id` is rejected.
+1. **`FileStreamHeader` (`FILE_STREAM_HEADER_LEN = 64` bytes, written once at stream start):**
+   | Offset | Size | Field | Validation |
+   | :--- | :---: | :--- | :--- |
+   | `0` | 4 | `magic` | Exact ASCII `b"MDF1"` |
+   | `4` | 16 | `transfer_id` | Must match active transfer |
+   | `20` | 32 | `canonical_offer_digest` | Must match accepted offer digest |
+   | `52` | 4 | `file_id` | `u32 BE` valid canonical `FileId` in offer |
+   | `56` | 4 | `chunk_size_bytes` | `u32 BE` equal to manifest / `TransferAccept.chunk_size_bytes` |
+   | `60` | 4 | `flags` | `u32 BE`, must be `0` in `MDF1` |
+
+2. **`ChunkFrameHeader` (`CHUNK_HEADER_LEN = 76` bytes + `payload_len` raw payload bytes):**
+   | Offset | Size | Field | Validation (Before Allocation) |
+   | :--- | :---: | :--- | :--- |
+   | `0` | 4 | `frame_magic` | Exact ASCII `b"MDC1"` |
+   | `4` | 16 | `transfer_id` | Must match stream's `transfer_id` |
+   | `20` | 4 | `file_id` | `u32 BE` matching stream's `file_id` |
+   | `24` | 8 | `chunk_index` | `u64 BE`, strictly increasing `0..chunk_count`, unverified |
+   | `32` | 8 | `offset_bytes` | `u64 BE`, exact `chunk_index * chunk_size_bytes` |
+   | `40` | 4 | `payload_len` | `u32 BE`, `1 <= payload_len <= chunk_size_bytes` and equal to `expected_chunk_len(chunk_index)` |
+   | `44` | 32 | `chunk_blake3` | Must equal `BLAKE3(payload)` after reading exact `payload_len` bytes |
+
+3. **`StreamTrailer` (`STREAM_TRAILER_LEN = 32` bytes, written before `send.finish()`):**
+   | Offset | Size | Field | Validation |
+   | :--- | :---: | :--- | :--- |
+   | `0` | 4 | `frame_magic` | Exact ASCII `b"MDE1"` |
+   | `4` | 16 | `transfer_id` | Must match stream's `transfer_id` |
+   | `20` | 4 | `file_id` | `u32 BE` matching stream's `file_id` |
+   | `24` | 8 | `chunks_sent` | `u64 BE` verified equal to received chunk count on this stream |
+   - Followed immediately by clean QUIC EOF (any trailing bytes or premature EOF without `MDE1` is rejected as `MalformedChunkFrame` or `TruncatedStream`).
+
+### 7. Ordering, Gaps & Resume Contract
+- Chunks within a file stream **must arrive in strictly increasing `chunk_index` order** (`prev < next`). Out-of-order backwards indices and already-verified indices (either within the current stream or persisted from an earlier session's bitmap) are rejected as `UnexpectedChunk` / `DuplicateChunk`.
+- Gaps are permitted where intermediate chunks were already verified and reported set in `TransferResumeResponse.files[i].verified_bitmap` (LSB-first bitset capped at `1 MiB` per file / `2 MiB` aggregate per resume response, unused trailing bits required to be `0`).
+- Resume binding requires authenticated TLS `DeviceId`, `transfer_id`, AND `canonical_offer_digest` (`MDCO-v1`) match; mismatched digests or missing/corrupt receiver manifests cause `TransferResumeResponse { resumable: false, .. }`.
+- Phase 2 data transfers require `FileMetadata.blake3_hash = Some(...)` on every offered file; `TransferComplete` is emitted **only** after all files pass whole-file BLAKE3 verification, `sync_all()`, and atomic non-overwriting finalization.

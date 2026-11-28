@@ -4,8 +4,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::{ControlMessage, ProtocolError};
 
-/// Default maximum control-frame payload size (1 MiB).
-pub const DEFAULT_MAX_FRAME_SIZE: u32 = 1024 * 1024;
+/// Default maximum control-frame payload size (2 MiB, aligned with `MAX_MANIFEST_SIZE_BYTES`).
+pub const DEFAULT_MAX_FRAME_SIZE: u32 = 2 * 1024 * 1024;
 
 /// Length-prefixed CBOR codec enforcing strict frame size limits before allocation.
 #[derive(Debug, Clone, Copy)]

@@ -1,7 +1,7 @@
 # MeshDrop System Design
 
-**Status:** Phase 1.6 (State Machine & Safe Server Orchestration Implemented; Filesystem Safety & Resource Contracts Finalized for Phase 2)  
-**Last Updated:** 2026-11-27
+**Status:** Phase 2 Complete (`meshdrop-core`, `meshdrop-protocol`, `meshdrop-storage`, `meshdrop-transport`, and `meshdrop-cli` Implemented & Verified)  
+**Last Updated:** 2026-11-28
 
 ---
 
@@ -65,7 +65,7 @@ Pure domain aggregate `Transfer` (independent of Tokio, Quinn, storage, or Andro
 
 ---
 
-## 3. Aggregate Resource Limit Contracts (Policy Finalized; Phase 2 Limits Provisional)
+## 3. Aggregate Resource Limit Contracts (Validated by Phase 2 Benchmarks)
 
 Reject transfers **before** allocating chunk buffers or reserving staging disk space whenever any limit is exceeded:
 
@@ -76,49 +76,51 @@ Reject transfers **before** allocating chunk buffers or reserving staging disk s
 | `max_pending_handshakes` | `32` | **Implemented (1.5)** | Bounds unauthenticated TLS handshake state |
 | `approval_timeout` / `client_hello_timeout` | `60s` / `5s` | **Implemented (1.5)** | Prevents stalled prompts & slow-loris peers |
 | `MAX_FILES_PER_OFFER` | `1,024` | **Implemented (1.5)** | Bounds offer validation & manifest complexity |
-| `MAX_CONTROL_FRAME_SIZE` | `1 MiB` | **Implemented (1.5)** | Checked before buffer allocation |
-| `MAX_ACTIVE_TRANSFERS` | `4` | **Provisional (Phase 2)** | Bounds concurrent disk/storage engines |
-| `MAX_CONCURRENT_DATA_STREAMS` | `4` per transfer | **Provisional (Phase 2)** | Multiplexes files without flash thrashing |
-| `MAX_FILE_SIZE_BYTES` | `64 GiB` | **Provisional (Phase 2)** | Prevents 64-bit bitmap/storage abuse; negotiated via capabilities |
-| `MAX_TOTAL_TRANSFER_BYTES` | `256 GiB` | **Provisional (Phase 2)** | Bounds aggregate offer size; negotiated via capabilities |
-| `MAX_MANIFEST_SIZE_BYTES` | `2 MiB` | **Provisional (Phase 2)** | Caps CBOR manifest + chunk bitmaps loaded into RAM |
-| `MAX_CHUNK_BITMAP_BYTES` | `1 MiB` | **Provisional (Phase 2)** | Covers > 2 TiB at 256 KiB chunks; rejects tiny-chunk bitmap bombs |
-| `MAX_BUFFERED_CHUNK_MEMORY` | `32 MiB` | **Provisional (Phase 2)** | `4 streams * 4 queued chunks * up to 2 MiB` |
-| `MAX_PER_PEER_STAGING_BYTES` | `16 GiB` | **Provisional (Phase 2)** | Prevents one peer exhausting partial staging quota |
-| `MAX_AGGREGATE_STAGING_BYTES` | `64 GiB` | **Provisional (Phase 2)** | Caps total incomplete `.meshdrop-staging` footprint |
+| `MAX_CONTROL_FRAME_SIZE` | `2 MiB` | **Implemented (2A)** | Aligned with `MAX_MANIFEST_SIZE_BYTES`; checked before allocation |
+| `MAX_ACTIVE_TRANSFERS` | `4` | **Implemented (2B/2F)** | Bounds concurrent storage & disk engines |
+| `MAX_CONCURRENT_DATA_STREAMS` | `4` per transfer | **Implemented (2C–2F)** | Multiplexes files without flash thrashing |
+| `MAX_FILE_SIZE_BYTES` | `64 GiB` | **Implemented (2A)** | Enforced via capability negotiation & geometry |
+| `MAX_TOTAL_TRANSFER_BYTES` | `256 GiB` | **Implemented (2A)** | Bounds aggregate offer size; negotiated via capabilities |
+| `MAX_MANIFEST_SIZE_BYTES` | `2 MiB` | **Implemented (2B)** | Caps compact CBOR manifest + per-chunk hashes loaded into RAM |
+| `MAX_CHUNK_BITMAP_BYTES` | `1 MiB` | **Implemented (2A)** | Covers > 2 TiB at 256 KiB chunks; rejects tiny-chunk bitmap bombs |
+| `MAX_BUFFERED_CHUNK_MEMORY` | `32 MiB` | **Implemented (2F)** | Bounded via byte semaphore across streams + storage queue |
+| `MAX_PER_PEER_STAGING_BYTES` | `16 GiB` | **Implemented (2B)** | Prevents one peer exhausting partial staging quota |
+| `MAX_AGGREGATE_STAGING_BYTES` | `64 GiB` | **Implemented (2B)** | Caps total incomplete `.meshdrop-staging` footprint |
 
-*(Values marked **Provisional** will be validated and tuned via Phase 2 benchmarks before locking production defaults.)*
+*(Validated in release-mode Phase 2 benchmarks in [`PERFORMANCE.md`](PERFORMANCE.md); two independent CLI processes transfer `1 GiB` using `<= 16 MiB` peak working-set RAM per process.)*
 
 ---
 
-## 4. Phase 2 Filesystem Safety & Durability Architecture (Designed — Not Yet Implemented)
+## 5. Phase 2 Concurrent Transfer Pipeline & Shutdown Coordination (`meshdrop-transport`)
 
-### 4.1 Why `canonicalize()`-then-Write Is Insufficient (TOCTOU Prevention)
-Checking `canonicalize(parent)` and later calling `File::create(path)` creates a **time-of-check/time-of-use (TOCTOU)** race: a local process could swap an intermediate directory with a symlink or NTFS junction between the two syscalls. Phase 2 eliminates this via **handle-relative, no-follow directory traversal**:
+- **Sender Double-Buffered Stream Pipeline:** Each active unidirectional file stream (`max_concurrent_streams <= 4`) runs one `spawn_blocking` reader + per-chunk BLAKE3 hasher recycling two chunk-sized buffers via bounded `mpsc` channels (`cap = 2`) with the async QUIC writer, keeping memory `O(1)` relative to file size while overlapping disk reads/hashing with QUIC I/O and checking file size/`mtime` mid-stream to abort altered sources cleanly.
+- **Sender Restart State (`SenderStateStore`):** `<state_dir>/<transfer_id>.sender.cbor` persists `(transfer_id, sender_device_id, receiver_device_id, protocol_version, canonical_offer_digest, chunk_size_bytes, files)` before opening data streams. On `resume_transfer()`, `verify_sender_sources_unchanged` streams every file (64 KiB buffer) to verify exact size + whole-file BLAKE3 before requesting missing chunk bitmaps.
+- **Receiver Storage Actor:** `handle_receiver_transfer` drives QUIC `accept_uni` workers gated by `MAX_BUFFERED_CHUNK_MEMORY` (`32 MiB` queue depth clamped `2..=16` chunks) into a single-owner `spawn_blocking` `TransferStorageSession` actor, flushing `TransferProgress` control updates strictly after durability checkpoints commit.
+- **Graceful Terminal Draining:** `send_terminal_and_drain` writes terminal `TransferComplete` / `TransferPause` frames, flushes `ctrl_send.finish()`, and awaits brief peer control-stream EOF before releasing session handles, while `MeshDropServer::drain_sessions` allows `max_sessions`-bounded runs (`--once`) to complete long transfers without tripping the short `shutdown_grace_period` (`2s`) unless `ShutdownSignal` fires.
+
+---
+
+## 4. Phase 2 Filesystem Safety & Durability Engine (`meshdrop-storage` — Implemented)
+
+### 4.1 Handle-Relative, No-Follow Containment (Zero `unsafe` Code)
+Checking `canonicalize(parent)` and later calling `File::create(path)` creates a **time-of-check/time-of-use (TOCTOU)** race. `meshdrop-storage` eliminates path-based TOCTOU via `cap-std::fs::Dir` handle-relative operations while preserving `#![forbid(unsafe_code)]`:
 
 - **POSIX (Linux / Android / macOS):**
-  - Open `dest_root` once as an anchored directory FD (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`).
-  - Walk each validated relative path segment using **`openat`** with **`O_NOFOLLOW | O_DIRECTORY`** (using `openat2` + `RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH` on Linux 5.6+ where available, with `openat` + `O_NOFOLLOW` segment fallback for older Android kernels).
-  - Open target/temp files relative to the parent FD with `O_NOFOLLOW | O_CREAT | O_EXCL` (for new files) so no symlink can ever be traversed or overwritten.
+  - `VerifiedDestination::open_or_create` opens `dest_root` once as an anchored directory FD and inspects `dir_metadata()` to reject symlinks/non-directories.
+  - Child directory/file operations run relative to the `cap_std::fs::Dir` handle (`openat2` + `RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH` on Linux 5.6+, `openat` + `O_NOFOLLOW` fallback elsewhere).
 - **Windows (NTFS):**
-  - Open root and intermediate directories using Win32 `CreateFileW` with **`FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`** (never follows NTFS symlinks or directory junctions!).
-  - Inspect `GetFileInformationByHandleEx(FileAttributeTagInfo)` to assert `FILE_ATTRIBUTE_REPARSE_POINT` is **unset** on every traversed component and staging folder.
-  - Perform file/directory creation relative to the verified parent handle (or verify reparse attributes on open handles without re-resolving string paths).
-- **Safe Staging Directory:**
-  - Created at `<dest_root>/.meshdrop-staging/<transfer_id>/` using the same handle-relative / no-reparse-point guard, guaranteeing staging sits on the **same volume** as final destinations (required for atomic rename) and cannot be redirected via a pre-planted junction.
+  - `open_verified_root_dir` opens `dest_root` via `OpenOptionsExt` with `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT` (without `FILE_SHARE_DELETE`), verifies `FILE_ATTRIBUTE_REPARSE_POINT == 0` directly on the open OS handle, and converts that handle via `cap_std::fs::Dir::from_std_file`.
+  - Every child path inside `dest_root` and `.meshdrop-staging` checks `symlink_metadata()` + `FILE_ATTRIBUTE_REPARSE_POINT == 0` and uses `cap-std`'s handle-relative traversal, rejecting Windows reserved names, ADS (`:`), symlinks, and NTFS directory junctions (verified via `mklink /J` tests).
+- **Flat-Filename Policy & Decoupled Staging:**
+  - Initial Phase 2 storage enforces flat filenames (`validate_flat_filename`, rejecting nested `/`; directory-tree support is deferred to future functionality).
+  - Staging files sit at `<dest_root>/.meshdrop-staging/<transfer_id.to_hex()>/file_<id:04>.part.meshdrop.tmp` — never constructed from untrusted peer paths and guaranteed on the **same volume** as destinations.
 
-### 4.2 Manifest Durability, Corruption & Concurrency (`manifest.cbor`)
-- **Format & Version:** CBOR envelope `{ schema_version: 1, payload: TransferManifest, payload_blake3: [u8; 32] }`, capped at `2 MiB`.
-- **Temp Naming & Atomic Update:** Write to `manifest.cbor.tmp` -> `sync_all()` -> atomically replace `manifest.cbor` -> (POSIX: `fsync` parent dir FD).
-- **Partial-Write & Corruption Recovery:** On load, verify `payload_blake3 == blake3(payload_bytes)`. If `manifest.cbor` is missing or corrupt while `manifest.cbor.bak` / `manifest.cbor.tmp` exists, fail safe: never resume blindly from unverified state; quarantine corrupt state and either re-verify chunks or restart cleanly.
-- **Duplicate & Concurrent Update Handling:** Serialize writes per transfer via a single storage actor + advisory lockfile (`manifest.lock`) inside `<staging>/<transfer_id>/` so concurrent processes cannot corrupt bitmaps.
-- **Stale Manifest Cleanup:** Startup sweep deletes `Committed` leftovers and expired (`now > expires_at_unix_ms`, default 7 days) staging directories.
+### 4.2 Manifest Durability, Resume Revalidation & Concurrency (`manifest.cbor`)
+- **Format & Envelope:** Compact CBOR byte-string `ManifestEnvelope { schema_version: 1, payload_bytes, payload_blake3 }`, capped at `2 MiB` before allocation and verified via both `payload_blake3` and self-consistent `MDCO-v1` `canonical_offer_digest`.
+- **Per-Chunk Hashes & Batched Checkpoints:** Verified chunks write at exact offsets to `.part.meshdrop.tmp` and remain uncommitted until a durability checkpoint runs `file.sync_all()`, merges verified bits + per-chunk BLAKE3 hashes into `manifest`, writes `manifest.cbor.tmp` + `sync_all()`, and atomically replaces `manifest.cbor`. Crashes leave uncommitted chunks unindexed so recovery re-requests them cleanly.
+- **Exclusive Locking & Startup Sweep:** Each transfer staging folder is guarded by an exclusive `fs4::FileExt::try_lock` advisory lock on `manifest.lock`. `StorageManager::cleanup_stale_transfers()` sweeps committed, cancelled, corrupt, and expired (`7`-day TTL) unlocked directories.
+- **Resume Revalidation:** `StorageManager::open_for_resume` re-reads and re-hashes every chunk claimed in `verified_bitmap` using a single reusable buffer against `verified_chunk_hashes`; any missing or corrupted chunk is cleared before emitting `TransferResumeResponse`. Corrupt manifests are quarantined/removed safely (`ResumeInspection::Rejected { was_corrupt: true }`).
 
-### 4.3 Windows Atomic Replacement & Finalization Strategy
-`std::fs::rename` does **not** match POSIX atomic overwrite/lock semantics on Windows NTFS:
-1. **Replacing an Existing Manifest (`manifest.cbor.tmp -> manifest.cbor`):**
-   - If `manifest.cbor` already exists, use Win32 **`ReplaceFileW`** (or **`MoveFileExW` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`**), falling back cleanly on `ERROR_FILE_NOT_FOUND` for first-time creation.
-   - Wrap replacement in bounded exponential backoff retries (e.g., 5 retries up to 500 ms) for transient `ERROR_SHARING_VIOLATION` (`32`) / `ERROR_ACCESS_DENIED` (`5`) caused by Windows Defender or Search Indexer read handles.
-2. **Finalizing Completed User Files (Never Overwrite Existing Files):**
-   - Resolve non-colliding filename (`report.pdf` -> `report (1).pdf`) via `OpenOptions::new().write(true).create_new(true)` reservation **inside** the handle-verified destination directory, or `SetFileInformationByHandle(FileRenameInfoEx)` with `ReplaceIfExists = false` + sharing-violation retries.
-   - Record `CommitState::Committing` in `manifest.cbor` before moving `.meshdrop.tmp` and `CommitState::Committed` after finalization; if a crash occurs mid-finalization, startup recovery checks destination existence/BLAKE3 hash and completes or cleans up safely.
+### 4.3 Non-Overwriting Atomic Finalization (Windows vs. POSIX)
+- **Manifest replacement:** `cap_std::fs::Dir::rename` inside staging with bounded exponential backoff retries (`[25, 50, 100, 150, 175]` ms) on Windows `ERROR_SHARING_VIOLATION` (`32`) and `ERROR_ACCESS_DENIED` (`5`) caused by Windows Defender / Search Indexer; on Unix, parent directory FD is synchronized (`fsync`) after rename.
+- **Finalizing completed user files:** Staging file handles are `sync_all()`ed and closed (preventing Windows open-handle sharing violations) before publishing to `dest_root`. `finalize_non_colliding()` links the verified file via `hard_link(tmp, dest_dir, candidate)` (`report.pdf` -> `report (1).pdf`), which fails atomically with `AlreadyExists` on both POSIX and Windows NTFS so existing user files are **never** overwritten (with an atomic `create_new(true)` + rename fallback on filesystems lacking hard-link support such as FAT32/exFAT). On Windows, open `manifest.lock` and staging `Dir` handles (opened without `FILE_SHARE_DELETE`) are explicitly dropped before removing `.meshdrop-staging/<transfer_id>/`.

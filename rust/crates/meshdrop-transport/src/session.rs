@@ -4,13 +4,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use meshdrop_core::DeviceId;
+use meshdrop_core::{DeviceId, MAX_ACTIVE_TRANSFERS};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 use crate::TransportError;
 
 /// Configurable operational bounds protecting the receiver from slow-loris peers,
-/// abandoned handshakes, and connection floods.
+/// abandoned handshakes, stalled transfers, and connection floods.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionLimits {
     /// Maximum duration allowed for an incoming QUIC + TLS 1.3 handshake.
@@ -21,8 +21,12 @@ pub struct SessionLimits {
     pub control_message_timeout: Duration,
     /// Maximum duration allowed for user/policy approval of a `TransferOffer`.
     pub approval_timeout: Duration,
+    /// Maximum inactivity period without valid data/control progress during an active transfer.
+    pub transfer_inactivity_timeout: Duration,
     /// Maximum concurrent active authenticated sessions globally.
     pub max_concurrent_sessions: usize,
+    /// Maximum concurrent active transfers holding storage/disk engines globally.
+    pub max_active_transfers: usize,
     /// Maximum concurrent active sessions allowed from any single peer [`DeviceId`].
     pub max_sessions_per_peer: usize,
     /// Maximum concurrent in-flight QUIC/TLS handshakes before `incoming.refuse()`.
@@ -38,7 +42,9 @@ impl Default for SessionLimits {
             client_hello_timeout: Duration::from_secs(5),
             control_message_timeout: Duration::from_secs(10),
             approval_timeout: Duration::from_secs(60),
+            transfer_inactivity_timeout: Duration::from_secs(30),
             max_concurrent_sessions: 16,
+            max_active_transfers: MAX_ACTIVE_TRANSFERS,
             max_sessions_per_peer: 2,
             max_pending_handshakes: 32,
             shutdown_grace_period: Duration::from_secs(2),
@@ -95,6 +101,7 @@ pub struct AdmissionController {
     limits: SessionLimits,
     handshake_semaphore: Arc<Semaphore>,
     session_semaphore: Arc<Semaphore>,
+    transfer_semaphore: Arc<Semaphore>,
     per_peer_active: Arc<Mutex<HashMap<DeviceId, usize>>>,
 }
 
@@ -106,6 +113,7 @@ impl AdmissionController {
             limits,
             handshake_semaphore: Arc::new(Semaphore::new(limits.max_pending_handshakes.max(1))),
             session_semaphore: Arc::new(Semaphore::new(limits.max_concurrent_sessions.max(1))),
+            transfer_semaphore: Arc::new(Semaphore::new(limits.max_active_transfers.max(1))),
             per_peer_active: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -167,6 +175,22 @@ impl AdmissionController {
             per_peer_active: Arc::clone(&self.per_peer_active),
             _global_permit: global_permit,
         })
+    }
+
+    /// Attempts to acquire an active transfer storage/data-plane permit without blocking.
+    ///
+    /// # Errors
+    /// Returns [`TransportError::AdmissionRejected`] if `max_active_transfers` is full.
+    pub fn try_acquire_transfer(&self) -> Result<OwnedSemaphorePermit, TransportError> {
+        self.transfer_semaphore
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                TransportError::AdmissionRejected(format!(
+                    "maximum active transfers ({}) reached",
+                    self.limits.max_active_transfers
+                ))
+            })
     }
 
     /// Returns the number of currently active sessions (for diagnostics/tests).

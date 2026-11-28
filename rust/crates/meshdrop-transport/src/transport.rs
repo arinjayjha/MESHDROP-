@@ -7,20 +7,27 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use meshdrop_core::{
-    negotiate_capabilities, CoreError, DeviceId, DeviceInfo, NegotiatedCapabilities,
-    PeerCapabilities, ProtocolVersion, Transfer, TransferRole,
+    CoreError, DeviceId, DeviceInfo, NegotiatedCapabilities, PeerCapabilities, ProtocolVersion,
+    Transfer, TransferId, TransferRole, DEFAULT_CHUNK_SIZE_BYTES,
 };
 use meshdrop_protocol::{
-    ClientHello, ControlMessage, FrameCodec, Ping, Pong, ProtocolError, ProtocolErrorCode,
-    ProtocolErrorMessage, ServerHello, TransferAccept, TransferOffer, TransferReject,
+    ControlMessage, FrameCodec, Ping, Pong, ProtocolError, ProtocolErrorCode, ProtocolErrorMessage,
+    TransferAccept, TransferOffer, TransferReject,
 };
+use meshdrop_storage::StorageManager;
 use rustls::pki_types::CertificateDer;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use crate::session::{AdmissionController, SessionGuard, SessionLimits, ShutdownSignal};
 use crate::tls::{build_client_config, build_server_config};
+use crate::transfer::{
+    client_control_handshake, execute_sender_resume, execute_sender_transfer,
+    handle_receiver_transfer, read_with_deadline_and_cancel, send_terminal_control_message,
+    server_control_handshake, LocalControlCommand, ReceiverTransferOutcome, SenderTransferOutcome,
+    ServerHandshakeCtx, TransferExecutionConfig, TransferProgressEvent,
+};
 use crate::{CertificateBundle, TransportError};
 
 /// Synthetic SNI passed to Quinn's `connect()`. Authentication relies strictly on
@@ -146,6 +153,28 @@ impl MeshDropServer {
         )
     }
 
+    /// Binds a Phase 2 QUIC server endpoint with `PeerCapabilities::phase2_default()`.
+    ///
+    /// # Errors
+    /// Returns [`TransportError`] if TLS setup, capability validation, or UDP bind fails.
+    pub fn bind_phase2(
+        bind_addr: SocketAddr,
+        identity: &CertificateBundle,
+        local_device: DeviceInfo,
+        allowed_peer_fingerprint: Option<DeviceId>,
+        limits: SessionLimits,
+    ) -> Result<Self, TransportError> {
+        Self::bind_with_config(
+            bind_addr,
+            identity,
+            local_device,
+            allowed_peer_fingerprint,
+            limits,
+            ProtocolVersion::CURRENT,
+            PeerCapabilities::phase2_default(),
+        )
+    }
+
     /// Binds a QUIC server endpoint with explicit [`SessionLimits`], [`ProtocolVersion`],
     /// and [`PeerCapabilities`].
     ///
@@ -262,10 +291,143 @@ impl MeshDropServer {
                 codec: self.codec,
                 connect_duration: elapsed,
             },
+            admission: self.admission.clone(),
             local_version: self.local_version,
             limits,
             _guard: guard,
         }))
+    }
+
+    /// Runs the bounded Phase 2 file-transfer server accept loop, dispatching incoming
+    /// offers and resume requests into [`ManagedPeerSession::handle_transfer`].
+    pub async fn serve_transfers<F, Fut>(
+        &self,
+        shutdown: ShutdownSignal,
+        max_sessions: Option<usize>,
+        storage: Arc<StorageManager>,
+        approve: F,
+        progress_tx: Option<mpsc::Sender<TransferProgressEvent>>,
+    ) -> ServerSummary
+    where
+        F: Fn(DeviceId, DeviceInfo, TransferOffer) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), Option<String>>> + Send + 'static,
+    {
+        let approve = Arc::new(approve);
+        let limits = self.admission.limits();
+        let mut tasks: JoinSet<Result<ReceiverTransferOutcome, TransportError>> = JoinSet::new();
+        let mut summary = ServerSummary::default();
+        let mut handled_count: usize = 0;
+        let mut shutdown_rx = shutdown.subscribe();
+
+        loop {
+            if let Some(limit) = max_sessions {
+                if handled_count >= limit {
+                    break;
+                }
+            }
+
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_ok() && *shutdown_rx.borrow() {
+                        debug!("Shutdown signal received by MeshDropServer::serve_transfers");
+                        break;
+                    }
+                }
+                Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
+                    match joined {
+                        Ok(Ok(_)) => summary.completed_sessions += 1,
+                        Ok(Err(err)) => {
+                            warn!(error = %err, "Phase 2 transfer session ended with error");
+                            summary.rejected_or_failed_sessions += 1;
+                        }
+                        Err(join_err) => {
+                            warn!(error = %join_err, "Phase 2 transfer session panicked or cancelled");
+                            summary.rejected_or_failed_sessions += 1;
+                        }
+                    }
+                }
+                incoming_opt = self.endpoint.accept() => {
+                    let Some(incoming) = incoming_opt else {
+                        break;
+                    };
+                    let Ok(hs_permit) = self.admission.try_acquire_handshake() else {
+                        incoming.refuse();
+                        summary.rejected_or_failed_sessions += 1;
+                        continue;
+                    };
+
+                    handled_count += 1;
+                    let admission = self.admission.clone();
+                    let local_device = self.local_device.clone();
+                    let local_capabilities = self.local_capabilities.clone();
+                    let local_version = self.local_version;
+                    let codec = self.codec;
+                    let storage_c = Arc::clone(&storage);
+                    let approve_c = Arc::clone(&approve);
+                    let session_shutdown = shutdown.subscribe();
+                    let progress_c = progress_tx.clone();
+
+                    tasks.spawn(async move {
+                        let started = Instant::now();
+                        let connection = tokio::time::timeout(limits.tls_handshake_timeout, incoming)
+                            .await
+                            .map_err(|_| TransportError::SessionTimeout {
+                                stage: "TlsHandshake",
+                                timeout: limits.tls_handshake_timeout,
+                            })??;
+                        let connect_duration = started.elapsed();
+                        drop(hs_permit);
+
+                        let peer_device_id = extract_peer_device_id(&connection)?;
+                        let guard = match admission.try_acquire_session(peer_device_id) {
+                            Ok(guard) => guard,
+                            Err(err) => {
+                                connection.close(0u32.into(), b"admission limit exceeded");
+                                return Err(err);
+                            }
+                        };
+
+                        let session = ManagedPeerSession {
+                            inner: PeerConnection {
+                                connection,
+                                peer_device_id,
+                                local_device,
+                                local_capabilities,
+                                codec,
+                                connect_duration,
+                            },
+                            admission,
+                            local_version,
+                            limits,
+                            _guard: guard,
+                        };
+
+                        let res = session
+                            .handle_transfer(
+                                &storage_c,
+                                session_shutdown,
+                                move |peer_info, offer| approve_c(peer_device_id, peer_info, offer),
+                                progress_c,
+                            )
+                            .await;
+                        session.close(b"transfer session complete");
+                        res
+                    });
+                }
+            }
+        }
+
+        Self::drain_sessions(
+            tasks,
+            shutdown,
+            &mut shutdown_rx,
+            limits.shutdown_grace_period,
+            &mut summary,
+        )
+        .await;
+
+        self.shutdown().await;
+        summary
     }
 
     /// Runs the recommended bounded concurrent accept loop using Tokio [`JoinSet`] and
@@ -366,6 +528,7 @@ impl MeshDropServer {
                                 codec,
                                 connect_duration,
                             },
+                            admission,
                             local_version,
                             limits,
                             _guard: guard,
@@ -383,10 +546,51 @@ impl MeshDropServer {
             }
         }
 
-        if shutdown.is_cancelled() {
-            self.endpoint.close(0u32.into(), b"receiver shutdown");
+        Self::drain_sessions(
+            tasks,
+            shutdown,
+            &mut shutdown_rx,
+            limits.shutdown_grace_period,
+            &mut summary,
+        )
+        .await;
+
+        self.shutdown().await;
+        summary
+    }
+
+    async fn drain_sessions<T: 'static>(
+        mut tasks: JoinSet<Result<T, TransportError>>,
+        shutdown: ShutdownSignal,
+        shutdown_rx: &mut watch::Receiver<bool>,
+        grace_period: Duration,
+        summary: &mut ServerSummary,
+    ) {
+        // When stopping only because max_sessions was reached, allow admitted transfers
+        // to complete cleanly unless shutdown is later triggered.
+        if !shutdown.is_cancelled() {
+            while !tasks.is_empty() {
+                tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_ok() && *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    Some(joined) = tasks.join_next() => {
+                        match joined {
+                            Ok(Ok(_)) => summary.completed_sessions += 1,
+                            Ok(Err(_)) | Err(_) => summary.rejected_or_failed_sessions += 1,
+                        }
+                    }
+                }
+            }
         }
-        let drain = tokio::time::timeout(limits.shutdown_grace_period, async {
+
+        if tasks.is_empty() {
+            return;
+        }
+
+        let drain = tokio::time::timeout(grace_period, async {
             while let Some(joined) = tasks.join_next().await {
                 match joined {
                     Ok(Ok(_)) => summary.completed_sessions += 1,
@@ -398,9 +602,6 @@ impl MeshDropServer {
         if drain.is_err() {
             tasks.abort_all();
         }
-
-        self.shutdown().await;
-        summary
     }
 
     /// Initiates graceful endpoint shutdown and waits for active connections to close.
@@ -414,6 +615,7 @@ impl MeshDropServer {
 /// [`SessionLimits`] deadlines on every control-stream operation.
 pub struct ManagedPeerSession {
     inner: PeerConnection,
+    admission: AdmissionController,
     local_version: ProtocolVersion,
     limits: SessionLimits,
     _guard: SessionGuard,
@@ -458,6 +660,39 @@ impl ManagedPeerSession {
             .await
     }
 
+    /// Executes a full Phase 2 multi-file transfer or resume reception backed by `storage`.
+    ///
+    /// # Errors
+    /// Returns [`TransportError`] on timeout, storage/quota/digest rejection, pause, cancellation,
+    /// or connection drop.
+    pub async fn handle_transfer<F, Fut>(
+        &self,
+        storage: &Arc<StorageManager>,
+        shutdown_rx: watch::Receiver<bool>,
+        approve: F,
+        progress_tx: Option<mpsc::Sender<TransferProgressEvent>>,
+    ) -> Result<ReceiverTransferOutcome, TransportError>
+    where
+        F: FnOnce(DeviceInfo, TransferOffer) -> Fut,
+        Fut: Future<Output = Result<(), Option<String>>>,
+    {
+        handle_receiver_transfer(
+            &self.inner.connection,
+            &self.inner.codec,
+            &self.admission,
+            &self.inner.local_device,
+            &self.inner.local_capabilities,
+            self.local_version,
+            self.inner.peer_device_id,
+            self.limits,
+            storage,
+            shutdown_rx,
+            approve,
+            progress_tx,
+        )
+        .await
+    }
+
     /// Gracefully closes this session's QUIC connection.
     pub fn close(&self, reason: &[u8]) {
         self.inner.close(reason);
@@ -488,6 +723,23 @@ impl MeshDropClient {
             identity,
             local_device,
             PeerCapabilities::phase1_default(),
+        )
+    }
+
+    /// Creates a Phase 2 QUIC client endpoint with `PeerCapabilities::phase2_default()`.
+    ///
+    /// # Errors
+    /// Returns [`TransportError`] if capabilities are invalid or UDP bind fails.
+    pub fn bind_phase2(
+        bind_addr: SocketAddr,
+        identity: CertificateBundle,
+        local_device: DeviceInfo,
+    ) -> Result<Self, TransportError> {
+        Self::bind_with_capabilities(
+            bind_addr,
+            identity,
+            local_device,
+            PeerCapabilities::phase2_default(),
         )
     }
 
@@ -620,6 +872,70 @@ impl PeerConnection {
         Ok(self.connection.open_bi().await?)
     }
 
+    /// Opens a raw unidirectional QUIC stream on an outgoing client connection.
+    ///
+    /// # Errors
+    /// Returns [`TransportError::Connection`] if the connection is closed or errored.
+    pub async fn open_uni(&self) -> Result<quinn::SendStream, TransportError> {
+        Ok(self.connection.open_uni().await?)
+    }
+
+    /// Sends one or more local files over QUIC using Phase 2 chunked streaming, per-chunk and
+    /// whole-file BLAKE3 verification, bounded concurrency/memory, and pause/cancel control.
+    ///
+    /// # Errors
+    /// Returns [`TransportError`] on file validation error, connection/protocol failure, source
+    /// file change, or failure to receive `TransferComplete`.
+    pub async fn send_files(
+        &self,
+        file_paths: Vec<std::path::PathBuf>,
+        note: Option<String>,
+        config: TransferExecutionConfig,
+        control_rx: Option<mpsc::Receiver<LocalControlCommand>>,
+        progress_tx: Option<mpsc::Sender<TransferProgressEvent>>,
+    ) -> Result<SenderTransferOutcome, TransportError> {
+        execute_sender_transfer(
+            &self.connection,
+            &self.codec,
+            &self.local_device,
+            &self.local_capabilities,
+            self.peer_device_id,
+            file_paths,
+            note,
+            config,
+            control_rx,
+            progress_tx,
+        )
+        .await
+    }
+
+    /// Resumes an interrupted or paused transfer identified by `transfer_id` using the
+    /// persisted sender state record in `config.sender_state_dir`.
+    ///
+    /// # Errors
+    /// Returns [`TransportError`] if local source files changed, receiver rejects resume,
+    /// or streaming fails before `TransferComplete`.
+    pub async fn resume_transfer(
+        &self,
+        transfer_id: TransferId,
+        config: TransferExecutionConfig,
+        control_rx: Option<mpsc::Receiver<LocalControlCommand>>,
+        progress_tx: Option<mpsc::Sender<TransferProgressEvent>>,
+    ) -> Result<SenderTransferOutcome, TransportError> {
+        execute_sender_resume(
+            &self.connection,
+            &self.codec,
+            &self.local_device,
+            &self.local_capabilities,
+            self.peer_device_id,
+            transfer_id,
+            config,
+            control_rx,
+            progress_tx,
+        )
+        .await
+    }
+
     /// Executes the sender control flow with default [`SessionLimits`].
     ///
     /// # Errors
@@ -645,81 +961,17 @@ impl PeerConnection {
         limits: SessionLimits,
     ) -> Result<SenderSessionOutcome, TransportError> {
         let (mut send, mut recv) = self.open_bi().await?;
-        let hs_started = Instant::now();
-
-        let advertised_version = self
-            .local_capabilities
-            .supported_versions
-            .iter()
-            .copied()
-            .max()
-            .unwrap_or(ProtocolVersion::CURRENT);
-
-        let client_hello = ControlMessage::ClientHello(ClientHello {
-            version: advertised_version,
-            device: self.local_device.clone(),
-            capabilities: self.local_capabilities.clone(),
-        });
-        self.codec.write_message(&mut send, &client_hello).await?;
-
-        let server_hello_msg = tokio::time::timeout(
+        let (peer_device, expected_negotiated, protocol_handshake) = client_control_handshake(
+            &self.codec,
+            &self.local_device,
+            &self.local_capabilities,
+            self.peer_device_id,
             limits.client_hello_timeout,
-            self.codec.read_message(&mut recv),
+            &mut send,
+            &mut recv,
         )
-        .await
-        .map_err(|_| TransportError::SessionTimeout {
-            stage: "ServerHello",
-            timeout: limits.client_hello_timeout,
-        })??;
+        .await?;
 
-        let server_hello = match server_hello_msg {
-            ControlMessage::ServerHello(sh) => sh,
-            ControlMessage::Error(err) => {
-                return Err(TransportError::RemoteProtocolError {
-                    code: format!("{:?}", err.code),
-                    message: err.message,
-                });
-            }
-            other => {
-                return Err(TransportError::UnexpectedControlMessage {
-                    expected: "ServerHello",
-                    actual: other.kind(),
-                });
-            }
-        };
-
-        if server_hello.device.device_id != self.peer_device_id {
-            return Err(TransportError::IdentityMismatch {
-                tls_id: self.peer_device_id,
-                claimed_id: server_hello.device.device_id,
-            });
-        }
-
-        if !server_hello.accepted {
-            return Err(TransportError::HandshakeRejected {
-                remote_version: server_hello.version,
-                reason: server_hello
-                    .rejection_reason
-                    .unwrap_or_else(|| "rejected by receiver".to_string()),
-            });
-        }
-
-        // Independently recompute capability intersection and verify against ServerHello.negotiated.
-        let expected_negotiated =
-            negotiate_capabilities(&self.local_capabilities, &server_hello.capabilities)?;
-        let Some(server_negotiated) = server_hello.negotiated.clone() else {
-            return Err(TransportError::CapabilityNegotiationMismatch(
-                "accepted ServerHello omitted negotiated capabilities".to_string(),
-            ));
-        };
-        if server_negotiated != expected_negotiated {
-            return Err(TransportError::CapabilityNegotiationMismatch(
-                "ServerHello negotiated parameters disagree with deterministic intersection"
-                    .to_string(),
-            ));
-        }
-
-        let protocol_handshake = hs_started.elapsed();
         let offer_digest = offer.canonical_digest(expected_negotiated.version)?;
 
         if offer.files.len() > expected_negotiated.max_files_per_transfer as usize
@@ -756,6 +1008,17 @@ impl PeerConnection {
             ControlMessage::TransferAccept(accept) => {
                 if accept.transfer_id != expected_transfer_id {
                     return Err(TransportError::TransferIdMismatch);
+                }
+                accept.validate()?;
+                if accept.chunk_size_bytes < expected_negotiated.min_chunk_size_bytes
+                    || accept.chunk_size_bytes > expected_negotiated.max_chunk_size_bytes
+                {
+                    return Err(TransportError::CapabilityNegotiationMismatch(format!(
+                        "TransferAccept chunk_size_bytes {} outside negotiated range [{}..={}]",
+                        accept.chunk_size_bytes,
+                        expected_negotiated.min_chunk_size_bytes,
+                        expected_negotiated.max_chunk_size_bytes
+                    )));
                 }
                 transfer.accept()?;
                 OfferDecision::Accepted(accept)
@@ -820,7 +1083,7 @@ impl PeerConnection {
         send.finish()?;
 
         Ok(SenderSessionOutcome {
-            peer_device: server_hello.device,
+            peer_device,
             negotiated: expected_negotiated,
             decision,
             transfer,
@@ -852,105 +1115,16 @@ impl PeerConnection {
         .await?
         .map_err(TransportError::Connection)?;
 
-        let hs_started = Instant::now();
-        let hello_frame = read_with_deadline_and_cancel(
-            limits.client_hello_timeout,
-            "ClientHello",
-            &mut shutdown_rx,
-            self.codec.read_message(&mut recv),
-        )
-        .await;
-
-        let client_hello = match hello_frame {
-            Ok(Ok(ControlMessage::ClientHello(ch))) => ch,
-            Ok(Ok(other)) => {
-                let err_msg = ControlMessage::Error(ProtocolErrorMessage {
-                    code: ProtocolErrorCode::UnexpectedMessage,
-                    message: format!("expected ClientHello, got {}", other.kind()),
-                });
-                send_terminal_control_message(&self.codec, &mut send, &err_msg).await;
-                return Err(TransportError::UnexpectedControlMessage {
-                    expected: "ClientHello",
-                    actual: other.kind(),
-                });
-            }
-            Ok(Err(e)) => {
-                let err_msg = ControlMessage::Error(ProtocolErrorMessage {
-                    code: ProtocolErrorCode::MalformedMessage,
-                    message: e.to_string(),
-                });
-                send_terminal_control_message(&self.codec, &mut send, &err_msg).await;
-                return Err(TransportError::Protocol(e));
-            }
-            Err(timeout_or_cancel) => {
-                let err_msg = ControlMessage::Error(ProtocolErrorMessage {
-                    code: ProtocolErrorCode::SessionTimeout,
-                    message: timeout_or_cancel.to_string(),
-                });
-                send_terminal_control_message(&self.codec, &mut send, &err_msg).await;
-                return Err(timeout_or_cancel);
-            }
+        let hs_ctx = ServerHandshakeCtx {
+            codec: &self.codec,
+            local_device: &self.local_device,
+            local_capabilities: &self.local_capabilities,
+            local_version,
+            peer_device_id: self.peer_device_id,
+            limits,
         };
-
-        if client_hello.device.device_id != self.peer_device_id {
-            let err_msg = ControlMessage::Error(ProtocolErrorMessage {
-                code: ProtocolErrorCode::IdentityMismatch,
-                message: "ClientHello device_id does not match TLS certificate".to_string(),
-            });
-            send_terminal_control_message(&self.codec, &mut send, &err_msg).await;
-            return Err(TransportError::IdentityMismatch {
-                tls_id: self.peer_device_id,
-                claimed_id: client_hello.device.device_id,
-            });
-        }
-
-        if !local_version.is_compatible_with(client_hello.version) {
-            let reason = format!(
-                "unsupported protocol version {}; expected major {}",
-                client_hello.version, local_version.major
-            );
-            let reject_hello = ControlMessage::ServerHello(ServerHello {
-                accepted: false,
-                version: local_version,
-                device: self.local_device.clone(),
-                capabilities: self.local_capabilities.clone(),
-                negotiated: None,
-                rejection_reason: Some(reason),
-            });
-            send_terminal_control_message(&self.codec, &mut send, &reject_hello).await;
-            return Err(TransportError::VersionMismatch {
-                local: local_version,
-                remote: client_hello.version,
-            });
-        }
-
-        let negotiated =
-            match negotiate_capabilities(&client_hello.capabilities, &self.local_capabilities) {
-                Ok(n) => n,
-                Err(core_err) => {
-                    let reject_hello = ControlMessage::ServerHello(ServerHello {
-                        accepted: false,
-                        version: local_version,
-                        device: self.local_device.clone(),
-                        capabilities: self.local_capabilities.clone(),
-                        negotiated: None,
-                        rejection_reason: Some(core_err.to_string()),
-                    });
-                    send_terminal_control_message(&self.codec, &mut send, &reject_hello).await;
-                    return Err(TransportError::Core(core_err));
-                }
-            };
-
-        let server_hello = ControlMessage::ServerHello(ServerHello {
-            accepted: true,
-            version: negotiated.version,
-            device: self.local_device.clone(),
-            capabilities: self.local_capabilities.clone(),
-            negotiated: Some(negotiated.clone()),
-            rejection_reason: None,
-        });
-        self.codec.write_message(&mut send, &server_hello).await?;
-        let protocol_handshake = hs_started.elapsed();
+        let (peer_device, negotiated, protocol_handshake) =
+            server_control_handshake(&hs_ctx, &mut shutdown_rx, &mut send, &mut recv).await?;
 
         let offer_frame = read_with_deadline_and_cancel(
             limits.control_message_timeout,
@@ -1041,7 +1215,7 @@ impl PeerConnection {
             }
             res = tokio::time::timeout(
                 limits.approval_timeout,
-                approve(client_hello.device.clone(), offer.clone()),
+                approve(peer_device.clone(), offer.clone()),
             ) => {
                 match res {
                     Ok(decision) => decision,
@@ -1066,8 +1240,16 @@ impl PeerConnection {
         let accepted = match approval_result {
             Ok(()) => {
                 transfer.accept()?;
+                let accepted_chunk_size = offer
+                    .preferred_chunk_size_bytes
+                    .unwrap_or(DEFAULT_CHUNK_SIZE_BYTES)
+                    .clamp(
+                        negotiated.min_chunk_size_bytes,
+                        negotiated.max_chunk_size_bytes,
+                    );
                 let msg = ControlMessage::TransferAccept(TransferAccept {
                     transfer_id: offer.transfer_id,
+                    chunk_size_bytes: accepted_chunk_size,
                 });
                 self.codec.write_message(&mut send, &msg).await?;
                 true
@@ -1126,7 +1308,7 @@ impl PeerConnection {
 
         Ok(ReceiverSessionOutcome {
             peer_tls_id: self.peer_device_id,
-            peer_device: client_hello.device,
+            peer_device,
             negotiated,
             offer,
             transfer,
@@ -1138,41 +1320,6 @@ impl PeerConnection {
     /// Gracefully closes this QUIC connection.
     pub fn close(&self, reason: &[u8]) {
         self.connection.close(0u32.into(), reason);
-    }
-}
-
-async fn read_with_deadline_and_cancel<T, Fut>(
-    timeout: Duration,
-    stage: &'static str,
-    shutdown_rx: &mut watch::Receiver<bool>,
-    fut: Fut,
-) -> Result<T, TransportError>
-where
-    Fut: Future<Output = T>,
-{
-    if *shutdown_rx.borrow() {
-        return Err(TransportError::Cancelled);
-    }
-
-    tokio::select! {
-        changed = shutdown_rx.changed() => {
-            let _ = changed;
-            Err(TransportError::Cancelled)
-        }
-        res = tokio::time::timeout(timeout, fut) => {
-            res.map_err(|_| TransportError::SessionTimeout { stage, timeout })
-        }
-    }
-}
-
-async fn send_terminal_control_message(
-    codec: &FrameCodec,
-    send: &mut quinn::SendStream,
-    msg: &ControlMessage,
-) {
-    if codec.write_message(send, msg).await.is_ok() {
-        let _ = send.finish();
-        let _ = tokio::time::timeout(Duration::from_millis(250), send.stopped()).await;
     }
 }
 

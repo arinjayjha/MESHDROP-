@@ -15,6 +15,7 @@ blake3.workspace = true
 clap.workspace = true
 meshdrop-core = { path = "../meshdrop-core" }
 meshdrop-protocol = { path = "../meshdrop-protocol" }
+meshdrop-storage = { path = "../meshdrop-storage" }
 meshdrop-transport = { path = "../meshdrop-transport" }
 tokio.workspace = true
 tracing.workspace = true

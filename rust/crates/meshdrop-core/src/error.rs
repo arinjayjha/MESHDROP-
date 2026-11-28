@@ -73,4 +73,12 @@ pub enum CoreError {
     /// Transfer session or canonical offer digest did not match the bound aggregate.
     #[error("transfer identity or offer digest mismatch: {0}")]
     TransferBindingMismatch(String),
+
+    /// Chunk index, offset, size, or alignment violated file geometry invariants.
+    #[error("invalid chunk geometry: {0}")]
+    ChunkGeometry(String),
+
+    /// Verified-chunk bitmap exceeded limits, mismatched chunk count, or had invalid padding.
+    #[error("invalid verified-chunk bitmap: {0}")]
+    InvalidBitmap(String),
 }

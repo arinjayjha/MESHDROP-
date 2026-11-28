@@ -8,7 +8,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::CoreError;
+use crate::{CoreError, FileId};
 
 /// Maximum UTF-8 byte length allowed for device display names.
 pub const MAX_DEVICE_NAME_LEN: usize = 128;
@@ -171,8 +171,14 @@ pub struct ProtocolVersion {
 }
 
 impl ProtocolVersion {
+    /// Phase 1 / 1.6 baseline control protocol version (`1.0`).
+    pub const V1_0: Self = Self { major: 1, minor: 0 };
+
+    /// Phase 2 data-plane file-transfer protocol version (`1.1`).
+    pub const V1_1: Self = Self { major: 1, minor: 1 };
+
     /// Current MeshDrop protocol version implemented by this build.
-    pub const CURRENT: Self = Self { major: 1, minor: 0 };
+    pub const CURRENT: Self = Self::V1_1;
 
     /// Creates a new [`ProtocolVersion`].
     #[must_use]
@@ -248,6 +254,97 @@ impl FileMetadata {
     }
 }
 
+/// Canonical file entry produced by sorting and normalizing a validated offer file list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalFileEntry {
+    /// Deterministic 0-based file identifier in canonical sorted order.
+    pub file_id: FileId,
+    /// Original index inside the peer's `TransferOffer.files` slice.
+    pub original_index: usize,
+    /// File metadata with Unicode NFC-normalized `relative_path` and optional `mime_type`.
+    pub metadata: FileMetadata,
+}
+
+/// Validates offered file metadata, detects path/case/Unicode collisions, and returns
+/// canonically sorted [`CanonicalFileEntry`] values assigned sequential [`FileId`]s.
+///
+/// Sorting order matches `MDCO-v1`: ascending UTF-8 byte order of NFC-normalized `relative_path`.
+///
+/// # Errors
+/// Returns [`CoreError::InvalidOffer`] or [`CoreError::InvalidFileMetadata`] on invalid or
+/// colliding file metadata, file count limit overflow, or total byte-sum mismatch.
+pub fn canonical_file_entries(
+    files: &[FileMetadata],
+    declared_total_size_bytes: u64,
+) -> Result<Vec<CanonicalFileEntry>, CoreError> {
+    if files.is_empty() {
+        return Err(CoreError::InvalidOffer(
+            "offer must contain at least one file".to_string(),
+        ));
+    }
+    if files.len() > MAX_FILES_PER_OFFER {
+        return Err(CoreError::InvalidOffer(format!(
+            "offer file count {} exceeds maximum {MAX_FILES_PER_OFFER}",
+            files.len()
+        )));
+    }
+
+    let mut computed_total: u64 = 0;
+    let mut seen_collisions = HashSet::with_capacity(files.len());
+    let mut normalized_files = Vec::with_capacity(files.len());
+
+    for (original_index, file) in files.iter().enumerate() {
+        file.validate()?;
+        let collision_key = portable_collision_key(&file.relative_path);
+        if !seen_collisions.insert(collision_key) {
+            return Err(CoreError::InvalidOffer(format!(
+                "duplicate or case/Unicode-colliding path '{}'",
+                file.relative_path
+            )));
+        }
+        computed_total = computed_total
+            .checked_add(file.size_bytes)
+            .ok_or_else(|| CoreError::InvalidOffer("total_size_bytes overflows u64".to_string()))?;
+
+        let nfc_path: String = file.relative_path.nfc().collect();
+        let nfc_mime: Option<String> = file.mime_type.as_deref().map(|m| m.nfc().collect());
+        normalized_files.push((
+            original_index,
+            FileMetadata {
+                relative_path: nfc_path,
+                size_bytes: file.size_bytes,
+                blake3_hash: file.blake3_hash,
+                mime_type: nfc_mime,
+            },
+        ));
+    }
+
+    if computed_total != declared_total_size_bytes {
+        return Err(CoreError::InvalidOffer(format!(
+            "declared total_size_bytes ({declared_total_size_bytes}) != sum of file sizes ({computed_total})"
+        )));
+    }
+
+    normalized_files.sort_by(|a, b| {
+        a.1.relative_path
+            .as_bytes()
+            .cmp(b.1.relative_path.as_bytes())
+    });
+
+    let mut entries = Vec::with_capacity(normalized_files.len());
+    for (idx, (original_index, metadata)) in normalized_files.into_iter().enumerate() {
+        let file_id_u32 = u32::try_from(idx)
+            .map_err(|_| CoreError::InvalidOffer("file count exceeds u32".to_string()))?;
+        entries.push(CanonicalFileEntry {
+            file_id: FileId::new(file_id_u32),
+            original_index,
+            metadata,
+        });
+    }
+
+    Ok(entries)
+}
+
 /// Produces the deterministic `MDCO-v1` canonical byte representation for a transfer offer
 /// so identical logical offers serialize identically across Rust, Kotlin, and Swift.
 ///
@@ -274,71 +371,30 @@ pub fn canonical_offer_bytes(
     files: &[FileMetadata],
     total_size_bytes: u64,
 ) -> Result<Vec<u8>, CoreError> {
-    if files.is_empty() {
-        return Err(CoreError::InvalidOffer(
-            "offer must contain at least one file".to_string(),
-        ));
-    }
-    if files.len() > MAX_FILES_PER_OFFER {
-        return Err(CoreError::InvalidOffer(format!(
-            "offer file count {} exceeds maximum {MAX_FILES_PER_OFFER}",
-            files.len()
-        )));
-    }
+    let entries = canonical_file_entries(files, total_size_bytes)?;
 
-    let mut computed_total: u64 = 0;
-    let mut seen_collisions = HashSet::with_capacity(files.len());
-    let mut normalized_files = Vec::with_capacity(files.len());
-
-    for file in files {
-        file.validate()?;
-        let collision_key = portable_collision_key(&file.relative_path);
-        if !seen_collisions.insert(collision_key) {
-            return Err(CoreError::InvalidOffer(format!(
-                "duplicate or case/Unicode-colliding path '{}'",
-                file.relative_path
-            )));
-        }
-        computed_total = computed_total
-            .checked_add(file.size_bytes)
-            .ok_or_else(|| CoreError::InvalidOffer("total_size_bytes overflows u64".to_string()))?;
-
-        let nfc_path: String = file.relative_path.nfc().collect();
-        let nfc_mime: Option<String> = file.mime_type.as_deref().map(|m| m.nfc().collect());
-        normalized_files.push((nfc_path, file.size_bytes, file.blake3_hash, nfc_mime));
-    }
-
-    if computed_total != total_size_bytes {
-        return Err(CoreError::InvalidOffer(format!(
-            "declared total_size_bytes ({total_size_bytes}) != sum of file sizes ({computed_total})"
-        )));
-    }
-
-    // Deterministic array ordering by NFC UTF-8 bytes.
-    normalized_files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-
-    let mut out = Vec::with_capacity(128 + normalized_files.len() * 64);
+    let mut out = Vec::with_capacity(128 + entries.len() * 64);
     out.extend_from_slice(CANONICAL_OFFER_DOMAIN_V1);
     out.extend_from_slice(&protocol_version.major.to_be_bytes());
     out.extend_from_slice(&protocol_version.minor.to_be_bytes());
     out.extend_from_slice(sender_device_id.as_bytes());
     out.extend_from_slice(&total_size_bytes.to_be_bytes());
 
-    let file_count = u32::try_from(normalized_files.len())
+    let file_count = u32::try_from(entries.len())
         .map_err(|_| CoreError::InvalidOffer("file count exceeds u32".to_string()))?;
     out.extend_from_slice(&file_count.to_be_bytes());
 
-    for (path, size_bytes, blake3_hash, mime_type) in normalized_files {
-        write_len_prefixed_utf8(&mut out, &path)?;
-        out.extend_from_slice(&size_bytes.to_be_bytes());
-        match blake3_hash {
+    for entry in entries {
+        write_len_prefixed_utf8(&mut out, &entry.metadata.relative_path)?;
+        out.extend_from_slice(&entry.metadata.size_bytes.to_be_bytes());
+        match entry.metadata.blake3_hash {
             Some(digest) => {
                 out.push(0x01);
                 out.extend_from_slice(&digest);
             }
             None => out.push(0x00),
         }
-        match mime_type {
+        match entry.metadata.mime_type {
             Some(mime) => {
                 out.push(0x01);
                 write_len_prefixed_utf8(&mut out, &mime)?;
@@ -348,6 +404,124 @@ pub fn canonical_offer_bytes(
     }
 
     Ok(out)
+}
+
+/// Compact Serde helpers encoding byte slices (`Vec<u8>`) and 32-byte digests
+/// as true CBOR/binary byte strings instead of integer arrays.
+pub mod serde_bytes_compact {
+    use serde::{de, Deserializer, Serializer};
+
+    /// Serializes a byte slice as raw bytes (`serialize_bytes`).
+    ///
+    /// # Errors
+    /// Propagates serializer errors.
+    pub fn serialize_vec<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(bytes)
+    }
+
+    /// Deserializes a byte vector from raw bytes (or sequence fallback for flexibility).
+    ///
+    /// # Errors
+    /// Propagates deserializer errors.
+    pub fn deserialize_vec<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        struct Visitor;
+        impl<'de> de::Visitor<'de> for Visitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a byte string")
+            }
+
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(v.to_vec())
+            }
+
+            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1024));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_bytes(Visitor)
+    }
+
+    /// Serializes a `[u8; 32]` digest map (`BTreeMap<u64, [u8; 32]>`) compactly.
+    ///
+    /// # Errors
+    /// Propagates serializer errors.
+    pub fn serialize_hash_map<S: Serializer>(
+        map: &std::collections::BTreeMap<u64, [u8; 32]>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut ser_map = s.serialize_map(Some(map.len()))?;
+        for (k, v) in map {
+            ser_map.serialize_entry(k, &ByteArray32(*v))?;
+        }
+        ser_map.end()
+    }
+
+    /// Deserializes a `BTreeMap<u64, [u8; 32]>` encoded with compact byte-string values.
+    ///
+    /// # Errors
+    /// Propagates deserializer errors.
+    pub fn deserialize_hash_map<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<std::collections::BTreeMap<u64, [u8; 32]>, D::Error> {
+        struct MapVisitor;
+        impl<'de> de::Visitor<'de> for MapVisitor {
+            type Value = std::collections::BTreeMap<u64, [u8; 32]>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map of chunk_index -> 32-byte digest")
+            }
+
+            fn visit_map<M: de::MapAccess<'de>>(
+                self,
+                mut access: M,
+            ) -> Result<Self::Value, M::Error> {
+                let mut out = std::collections::BTreeMap::new();
+                while let Some((k, v)) = access.next_entry::<u64, ByteArray32>()? {
+                    out.insert(k, v.0);
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_map(MapVisitor)
+    }
+
+    struct ByteArray32([u8; 32]);
+
+    impl serde::Serialize for ByteArray32 {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_bytes(&self.0)
+        }
+    }
+
+    impl<'de> serde::Deserialize<'de> for ByteArray32 {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> de::Visitor<'de> for V {
+                type Value = ByteArray32;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("32 raw digest bytes")
+                }
+                fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                    let arr: [u8; 32] = v
+                        .try_into()
+                        .map_err(|_| de::Error::invalid_length(v.len(), &"32-byte digest"))?;
+                    Ok(ByteArray32(arr))
+                }
+            }
+            d.deserialize_bytes(V)
+        }
+    }
 }
 
 /// Computes the 32-byte BLAKE3 digest over [`canonical_offer_bytes`].
@@ -397,6 +571,21 @@ fn validate_display_string(field: &str, value: &str, max_len: usize) -> Result<(
 #[must_use]
 pub fn portable_collision_key(path: &str) -> String {
     path.nfc().collect::<String>().to_lowercase()
+}
+
+/// Validates a flat file name (single segment only, no `'/'` directory nesting)
+/// for Phase 2 flat destination storage policy.
+///
+/// # Errors
+/// Returns [`CoreError::InvalidFileMetadata`] if the name contains subdirectories or
+/// violates portable/Windows safety checks.
+pub fn validate_flat_filename(name: &str) -> Result<(), CoreError> {
+    if name.contains('/') {
+        return Err(CoreError::InvalidFileMetadata(format!(
+            "nested subdirectories are not supported in Phase 2 flat storage ('{name}')"
+        )));
+    }
+    validate_relative_path(name)
 }
 
 /// Validates a relative file path from an untrusted peer against MeshDrop's
@@ -745,5 +934,33 @@ mod tests {
             ..info
         };
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn canonical_file_entries_and_flat_filename_policy() {
+        let files = vec![
+            FileMetadata {
+                relative_path: "b.bin".to_string(),
+                size_bytes: 20,
+                blake3_hash: None,
+                mime_type: None,
+            },
+            FileMetadata {
+                relative_path: "a.bin".to_string(),
+                size_bytes: 10,
+                blake3_hash: None,
+                mime_type: None,
+            },
+        ];
+        let entries = canonical_file_entries(&files, 30).expect("canonical entries");
+        assert_eq!(entries[0].file_id, FileId::new(0));
+        assert_eq!(entries[0].metadata.relative_path, "a.bin");
+        assert_eq!(entries[0].original_index, 1);
+        assert_eq!(entries[1].file_id, FileId::new(1));
+        assert_eq!(entries[1].metadata.relative_path, "b.bin");
+        assert_eq!(entries[1].original_index, 0);
+
+        assert!(validate_flat_filename("report.pdf").is_ok());
+        assert!(validate_flat_filename("nested/report.pdf").is_err());
     }
 }

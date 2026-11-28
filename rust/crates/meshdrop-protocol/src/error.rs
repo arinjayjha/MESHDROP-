@@ -1,6 +1,6 @@
 //! Structured error types for `meshdrop-protocol`.
 
-use meshdrop_core::{CoreError, ProtocolVersion};
+use meshdrop_core::{CoreError, FileId, ProtocolVersion};
 use thiserror::Error;
 
 /// Errors returned during protocol encoding, decoding, framing, or validation.
@@ -59,5 +59,48 @@ pub enum ProtocolError {
         expected: &'static str,
         /// Received message kind.
         actual: &'static str,
+    },
+
+    /// Unidirectional data stream ended prematurely or missed its stream-end trailer.
+    #[error("truncated data stream: {0}")]
+    TruncatedStream(String),
+
+    /// Data stream header or stream-level identifier did not match the accepted transfer.
+    #[error("invalid data stream header: {0}")]
+    InvalidStreamHeader(String),
+
+    /// Data-plane chunk frame failed magic, framing, or trailing-byte checks.
+    #[error("malformed chunk frame: {0}")]
+    MalformedChunkFrame(String),
+
+    /// Chunk index was out of order or unexpected for the stream.
+    #[error("unexpected chunk {chunk_index}: {reason}")]
+    UnexpectedChunk {
+        /// Offending chunk index.
+        chunk_index: u64,
+        /// Diagnostic reason.
+        reason: String,
+    },
+
+    /// Peer re-transmitted a chunk index that was already verified.
+    #[error("duplicate chunk index {0}")]
+    DuplicateChunk(u64),
+
+    /// Chunk payload did not match the declared BLAKE3 digest in its frame header.
+    #[error("chunk digest mismatch for file {file_id} chunk {chunk_index}")]
+    ChunkDigestMismatch {
+        /// Canonical file identifier.
+        file_id: FileId,
+        /// Zero-based chunk index.
+        chunk_index: u64,
+    },
+
+    /// Declared chunk payload size exceeded negotiated limits before buffer allocation.
+    #[error("chunk size {actual} bytes exceeds maximum {max} bytes")]
+    ChunkTooLarge {
+        /// Declared chunk payload size.
+        actual: u32,
+        /// Maximum permitted chunk size.
+        max: u32,
     },
 }

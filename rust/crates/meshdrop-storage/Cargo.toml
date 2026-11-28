@@ -11,4 +11,11 @@ description = "Chunked file I/O, temporary file management, atomic commits, and 
 workspace = true
 
 [dependencies]
-# Phase 2 will add blake3, tokio, and meshdrop-core when chunked file storage starts.
+blake3.workspace = true
+cap-std.workspace = true
+ciborium.workspace = true
+fs4.workspace = true
+meshdrop-core = { path = "../meshdrop-core" }
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

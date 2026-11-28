@@ -1,23 +1,30 @@
-//! MeshDrop CLI — Phase 1.6 hardened sender, receiver, and dev keygen.
+//! MeshDrop CLI — Phase 2 production peer-to-peer file transfer sender, receiver, resume, and keygen.
 
 mod approval;
 
 use std::fs::File;
+use std::future::Future;
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use meshdrop_core::{
-    validate_relative_path, DeviceId, DeviceInfo, FileMetadata, ProtocolVersion, TransferId,
+    validate_chunk_size, validate_relative_path, DeviceId, DeviceInfo, FileMetadata,
+    ProgressMetrics, ProtocolVersion, TransferId, DEFAULT_CHUNK_SIZE_BYTES,
+    MAX_CONCURRENT_DATA_STREAMS,
 };
 use meshdrop_protocol::TransferOffer;
+use meshdrop_storage::{StorageConfig, StorageManager, DEFAULT_DISK_HEADROOM_BYTES};
 use meshdrop_transport::{
     generate_self_signed_pem, load_pem_files, write_pem_files, MeshDropClient, MeshDropServer,
-    OfferDecision, SessionLimits, ShutdownSignal,
+    OfferDecision, SenderTransferOutcome, SenderTransferStatus, SessionLimits, ShutdownSignal,
+    TransferControlHandle, TransferExecutionConfig, TransferProgressEvent,
 };
+use tokio::sync::mpsc;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -30,7 +37,7 @@ const STREAM_HASH_BUFFER_BYTES: usize = 64 * 1024;
 #[command(
     name = "meshdrop-cli",
     version,
-    about = "MeshDrop peer-to-peer QUIC/TLS networking CLI (Phase 1.6)"
+    about = "MeshDrop peer-to-peer QUIC/TLS file transfer CLI (Phase 2)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -53,7 +60,7 @@ enum Commands {
         name: String,
     },
 
-    /// Start a MeshDrop QUIC receiver listening for incoming peer connections.
+    /// Start a MeshDrop QUIC receiver listening for incoming peer file transfers.
     Receive {
         /// Local UDP address and port to bind (e.g. 0.0.0.0:4242, or 127.0.0.1:0).
         #[arg(long, default_value = "0.0.0.0:4242")]
@@ -67,6 +74,9 @@ enum Commands {
         /// Display name advertised in ServerHello.
         #[arg(long, default_value = "MeshDrop Receiver")]
         name: String,
+        /// Safe destination directory where received files are committed cleanly (never symlinks/junctions).
+        #[arg(long, default_value = "received")]
+        destination: PathBuf,
         /// Optional expected sender certificate fingerprint (64-hex BLAKE3 DeviceId).
         /// Required when --auto-accept is enabled.
         #[arg(long)]
@@ -84,9 +94,21 @@ enum Commands {
         /// Handle one incoming session and exit cleanly (useful for automated tests).
         #[arg(long)]
         once: bool,
+        /// Default preferred chunk size in bytes when offers leave chunk size unspecified.
+        #[arg(long, default_value_t = DEFAULT_CHUNK_SIZE_BYTES)]
+        chunk_size: u32,
+        /// Maximum concurrent QUIC data streams accepted per active transfer (1..=4).
+        #[arg(long, default_value_t = MAX_CONCURRENT_DATA_STREAMS)]
+        max_concurrent_streams: usize,
+        /// Minimum free disk headroom in bytes required beyond staged files.
+        #[arg(long, default_value_t = DEFAULT_DISK_HEADROOM_BYTES)]
+        headroom_bytes: u64,
+        /// Run legacy Phase 1.6 metadata-only offer/ping server instead of Phase 2 file storage.
+        #[arg(long)]
+        metadata_only: bool,
     },
 
-    /// Connect to a MeshDrop receiver over QUIC, verify its fingerprint, and send a transfer offer.
+    /// Connect to a MeshDrop receiver over QUIC, verify its fingerprint, and transfer files.
     Send {
         /// Receiver UDP address and port (e.g. 192.168.1.100:4242).
         #[arg(long)]
@@ -103,25 +125,64 @@ enum Commands {
         /// Display name advertised in ClientHello.
         #[arg(long, default_value = "MeshDrop Sender")]
         name: String,
-        /// Optional local file whose metadata (name, size, streaming BLAKE3) is placed into the offer.
-        /// Note: Phase 1.6 exchanges metadata offers only; file payload streaming begins in Phase 2.
-        #[arg(long)]
-        file: Option<PathBuf>,
-        /// Offered file name when --file is not specified.
+        /// Local file path to transfer (repeat --file to send multiple files in one bundle).
+        #[arg(long = "file", value_name = "PATH")]
+        files: Vec<PathBuf>,
+        /// Chunk size in bytes (64 KiB..=4 MiB, 4 KiB aligned).
+        #[arg(long, default_value_t = DEFAULT_CHUNK_SIZE_BYTES)]
+        chunk_size: u32,
+        /// Maximum concurrent QUIC unidirectional file streams opened (1..=4).
+        #[arg(long, default_value_t = MAX_CONCURRENT_DATA_STREAMS)]
+        max_concurrent_streams: usize,
+        /// Directory where sender-side durable resume records (<transfer_id>.sender.cbor) are stored.
+        #[arg(long, default_value = ".meshdrop-sender")]
+        state_dir: PathBuf,
+        /// Offered file name when no --file is specified (metadata-only ping mode).
         #[arg(long, default_value = "sample-transfer.txt")]
         offer_name: String,
-        /// Offered byte size when --file is not specified.
+        /// Offered byte size when no --file is specified (metadata-only ping mode).
         #[arg(long, default_value_t = 1_048_576)]
         offer_size: u64,
         /// Optional note attached to TransferOffer.
         #[arg(long)]
         note: Option<String>,
-        /// Connection timeout in seconds.
+        /// Connection/handshake timeout in seconds.
         #[arg(long, default_value_t = 10)]
         timeout_secs: u64,
-        /// Send a Ping/Pong probe on the control stream after offer resolution.
+        /// Send a Ping/Pong probe in metadata-only offer mode (when --file is omitted).
         #[arg(long)]
         ping: bool,
+    },
+
+    /// Resume a paused or interrupted Phase 2 transfer from sender durable state.
+    Resume {
+        /// Receiver UDP address and port.
+        #[arg(long)]
+        connect: SocketAddr,
+        /// Path to the sender's PEM certificate.
+        #[arg(long)]
+        cert: PathBuf,
+        /// Path to the sender's PEM private key.
+        #[arg(long)]
+        key: PathBuf,
+        /// TransferId (32-char hex) printed when the transfer started or paused.
+        #[arg(long)]
+        transfer_id: String,
+        /// Optional expected receiver fingerprint (verified against saved sender record if omitted/supplied).
+        #[arg(long)]
+        peer_fingerprint: Option<String>,
+        /// Display name advertised in ClientHello.
+        #[arg(long, default_value = "MeshDrop Sender")]
+        name: String,
+        /// Directory containing <transfer_id>.sender.cbor records.
+        #[arg(long, default_value = ".meshdrop-sender")]
+        state_dir: PathBuf,
+        /// Maximum concurrent QUIC unidirectional file streams opened on resume (1..=4).
+        #[arg(long, default_value_t = MAX_CONCURRENT_DATA_STREAMS)]
+        max_concurrent_streams: usize,
+        /// Connection/handshake timeout in seconds.
+        #[arg(long, default_value_t = 10)]
+        timeout_secs: u64,
     },
 }
 
@@ -155,22 +216,32 @@ async fn run(cli: Cli) -> Result<(), String> {
             cert,
             key,
             name,
+            destination,
             allowed_peer_fingerprint,
             auto_accept,
             auto_reject,
             reject_reason,
             once,
+            chunk_size,
+            max_concurrent_streams,
+            headroom_bytes,
+            metadata_only,
         } => {
             run_receive(ReceiveArgs {
                 bind,
                 cert,
                 key,
                 name,
+                destination,
                 allowed_peer_fingerprint,
                 auto_accept,
                 auto_reject,
                 reject_reason,
                 once,
+                chunk_size,
+                max_concurrent_streams,
+                headroom_bytes,
+                metadata_only,
             })
             .await
         }
@@ -180,25 +251,68 @@ async fn run(cli: Cli) -> Result<(), String> {
             key,
             peer_fingerprint,
             name,
-            file,
+            files,
+            chunk_size,
+            max_concurrent_streams,
+            state_dir,
             offer_name,
             offer_size,
             note,
             timeout_secs,
             ping,
         } => {
-            run_send(SendArgs {
+            if files.is_empty() {
+                run_send_metadata_only(SendMetadataArgs {
+                    connect,
+                    cert,
+                    key,
+                    peer_fingerprint,
+                    name,
+                    offer_name,
+                    offer_size,
+                    note,
+                    timeout_secs,
+                    ping,
+                })
+                .await
+            } else {
+                run_send_files(SendFilesArgs {
+                    connect,
+                    cert,
+                    key,
+                    peer_fingerprint,
+                    name,
+                    files,
+                    chunk_size,
+                    max_concurrent_streams,
+                    state_dir,
+                    note,
+                    timeout_secs,
+                })
+                .await
+            }
+        }
+        Commands::Resume {
+            connect,
+            cert,
+            key,
+            transfer_id,
+            peer_fingerprint,
+            name,
+            state_dir,
+            max_concurrent_streams,
+            timeout_secs,
+        } => {
+            run_resume(ResumeArgs {
                 connect,
                 cert,
                 key,
+                transfer_id,
                 peer_fingerprint,
                 name,
-                file,
-                offer_name,
-                offer_size,
-                note,
+                state_dir,
+                max_concurrent_streams,
                 timeout_secs,
-                ping,
             })
             .await
         }
@@ -246,22 +360,155 @@ struct ReceiveArgs {
     cert: PathBuf,
     key: PathBuf,
     name: String,
+    destination: PathBuf,
     allowed_peer_fingerprint: Option<String>,
     auto_accept: bool,
     auto_reject: bool,
     reject_reason: Option<String>,
     once: bool,
+    chunk_size: u32,
+    max_concurrent_streams: usize,
+    headroom_bytes: u64,
+    metadata_only: bool,
 }
 
 async fn run_receive(args: ReceiveArgs) -> Result<(), String> {
     let allowed_peer =
         validate_receive_policy(args.auto_accept, args.allowed_peer_fingerprint.as_deref())?;
+    validate_chunk_size(args.chunk_size)
+        .map_err(|e| format!("invalid --chunk-size {}: {e}", args.chunk_size))?;
 
     let bundle = load_pem_files(&args.cert, &args.key)
         .map_err(|e| format!("failed to load receiver credentials: {e}"))?;
     let local_device = make_device_info(bundle.device_id, &args.name)?;
 
     let limits = SessionLimits::default();
+    if args.metadata_only {
+        return run_receive_metadata_only(args, allowed_peer, bundle, local_device, limits).await;
+    }
+
+    let mut storage_cfg = StorageConfig::new(&args.destination);
+    storage_cfg.disk_space_headroom_bytes = args.headroom_bytes;
+    storage_cfg.limits.default_chunk_size_bytes = args.chunk_size;
+    storage_cfg.limits.max_concurrent_data_streams = args
+        .max_concurrent_streams
+        .clamp(1, MAX_CONCURRENT_DATA_STREAMS);
+    let storage = Arc::new(
+        StorageManager::open(storage_cfg)
+            .map_err(|e| format!("failed to initialize receiver destination: {e}"))?,
+    );
+    let cleanup = storage
+        .cleanup_stale_transfers()
+        .map_err(|e| format!("startup staging cleanup failed: {e}"))?;
+
+    let server =
+        MeshDropServer::bind_phase2(args.bind, &bundle, local_device, allowed_peer, limits)
+            .map_err(|e| format!("failed to start QUIC receiver: {e}"))?;
+    let actual_addr = server
+        .local_addr()
+        .map_err(|e| format!("failed to query bound address: {e}"))?;
+
+    println!("MeshDrop Receiver listening:");
+    println!("  Address     : {actual_addr}");
+    println!("  Fingerprint : {}", bundle.device_id);
+    println!("  Protocol    : v{}", ProtocolVersion::CURRENT);
+    println!("  Destination : {}", args.destination.display());
+    println!(
+        "  Limits      : max_sessions={}, per_peer={}, max_streams={}, chunk_default={} B, handshake_timeout={}s, approval_timeout={}s",
+        limits.max_concurrent_sessions,
+        limits.max_sessions_per_peer,
+        args.max_concurrent_streams.clamp(1, MAX_CONCURRENT_DATA_STREAMS),
+        args.chunk_size,
+        limits.client_hello_timeout.as_secs(),
+        limits.approval_timeout.as_secs()
+    );
+    if cleanup.removed_dirs > 0 || cleanup.retained_dirs > 0 || cleanup.quarantined_corrupt_dirs > 0
+    {
+        println!(
+            "  Staging     : removed={} expired, retained={} resumable, quarantined={} corrupt",
+            cleanup.removed_dirs, cleanup.retained_dirs, cleanup.quarantined_corrupt_dirs
+        );
+    }
+    if let Some(pin) = allowed_peer {
+        println!("  Pinned Peer : {pin}");
+    }
+    println!("Waiting for incoming QUIC transfers (Ctrl+C to pause/stop cleanly)...");
+    let _ = io::stdout().flush();
+
+    let approval_broker = (!args.auto_accept && !args.auto_reject).then(ApprovalBroker::stdio);
+    let shutdown = ShutdownSignal::new();
+    let signal_shutdown = shutdown.clone();
+    let signal_broker = approval_broker.clone();
+    let signal_task = tokio::spawn(async move {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            info!(error = %e, "Signal handler error");
+        }
+        println!("\nShutting down receiver (preserving any resumable checkpoints)...");
+        if let Some(broker) = signal_broker {
+            broker.shutdown();
+        }
+        signal_shutdown.cancel();
+    });
+
+    let (prog_tx, prog_rx) = mpsc::channel::<TransferProgressEvent>(64);
+    let prog_task = tokio::spawn(print_progress_loop("Recv", prog_rx));
+
+    let auto_accept = args.auto_accept;
+    let auto_reject = args.auto_reject;
+    let reject_reason = args.reject_reason;
+    let max_sessions = if args.once { Some(1) } else { None };
+    let broker_for_serve = approval_broker.clone();
+
+    let summary = server
+        .serve_transfers(
+            shutdown,
+            max_sessions,
+            storage,
+            move |peer_tls_id, peer_info, offer| {
+                let broker = broker_for_serve.clone();
+                let reject_reason = reject_reason.clone();
+                async move {
+                    resolve_offer_approval(
+                        allowed_peer,
+                        auto_accept,
+                        auto_reject,
+                        reject_reason,
+                        broker,
+                        peer_tls_id,
+                        peer_info,
+                        offer,
+                    )
+                    .await
+                }
+            },
+            Some(prog_tx),
+        )
+        .await;
+
+    if let Some(broker) = approval_broker {
+        broker.shutdown();
+    }
+    signal_task.abort();
+    let _ = prog_task.await;
+
+    if args.once && summary.completed_sessions == 0 {
+        return Err("receiver session failed or was rejected".to_string());
+    }
+
+    println!(
+        "Receiver stopped: completed_sessions={}, rejected_or_failed_sessions={}",
+        summary.completed_sessions, summary.rejected_or_failed_sessions
+    );
+    Ok(())
+}
+
+async fn run_receive_metadata_only(
+    args: ReceiveArgs,
+    allowed_peer: Option<DeviceId>,
+    bundle: meshdrop_transport::CertificateBundle,
+    local_device: DeviceInfo,
+    limits: SessionLimits,
+) -> Result<(), String> {
     let server =
         MeshDropServer::bind_with_limits(args.bind, &bundle, local_device, allowed_peer, limits)
             .map_err(|e| format!("failed to start QUIC receiver: {e}"))?;
@@ -272,7 +519,7 @@ async fn run_receive(args: ReceiveArgs) -> Result<(), String> {
     println!("MeshDrop Receiver listening:");
     println!("  Address     : {actual_addr}");
     println!("  Fingerprint : {}", bundle.device_id);
-    println!("  Protocol    : v{}", ProtocolVersion::CURRENT);
+    println!("  Protocol    : v{} (metadata-only)", ProtocolVersion::V1_0);
     println!(
         "  Limits      : max_sessions={}, per_peer={}, handshake_timeout={}s, approval_timeout={}s",
         limits.max_concurrent_sessions,
@@ -316,40 +563,17 @@ async fn run_receive(args: ReceiveArgs) -> Result<(), String> {
                 let broker = broker_for_serve.clone();
                 let reject_reason = reject_reason.clone();
                 async move {
-                    if auto_accept {
-                        if allowed_peer != Some(peer_tls_id) {
-                            return Err(Some(
-                                "Auto-accept rejected: peer is not the pinned fingerprint"
-                                    .to_string(),
-                            ));
-                        }
-                        println!(
-                            "\nIncoming session from pinned peer {peer_tls_id}:\n{}",
-                            format_offer_summary(&peer_info, &offer)
-                        );
-                        println!("  Decision    : AUTO-ACCEPT");
-                        println!("Session completed: accepted=true");
-                        Ok(())
-                    } else if auto_reject {
-                        println!(
-                            "\nIncoming session from peer {peer_tls_id}:\n{}",
-                            format_offer_summary(&peer_info, &offer)
-                        );
-                        println!("  Decision    : AUTO-REJECT");
-                        println!("Session completed: accepted=false");
-                        Err(reject_reason
-                            .or_else(|| Some("Rejected by receiver policy".to_string())))
-                    } else if let Some(broker) = broker {
-                        let summary = format!(
-                            "Incoming session from peer {peer_tls_id}:\n{}",
-                            format_offer_summary(&peer_info, &offer)
-                        );
-                        let res = broker.request_approval(summary).await;
-                        println!("Session completed: accepted={}", res.is_ok());
-                        res
-                    } else {
-                        Err(Some("Approval handler unavailable".to_string()))
-                    }
+                    resolve_offer_approval(
+                        allowed_peer,
+                        auto_accept,
+                        auto_reject,
+                        reject_reason,
+                        broker,
+                        peer_tls_id,
+                        peer_info,
+                        offer,
+                    )
+                    .await
                 }
             },
         )
@@ -367,13 +591,57 @@ async fn run_receive(args: ReceiveArgs) -> Result<(), String> {
     Ok(())
 }
 
-struct SendArgs {
+#[allow(clippy::too_many_arguments)]
+async fn resolve_offer_approval(
+    allowed_peer: Option<DeviceId>,
+    auto_accept: bool,
+    auto_reject: bool,
+    reject_reason: Option<String>,
+    broker: Option<ApprovalBroker>,
+    peer_tls_id: DeviceId,
+    peer_info: DeviceInfo,
+    offer: TransferOffer,
+) -> Result<(), Option<String>> {
+    if auto_accept {
+        if allowed_peer != Some(peer_tls_id) {
+            return Err(Some(
+                "Auto-accept rejected: peer is not the pinned fingerprint".to_string(),
+            ));
+        }
+        println!(
+            "\nIncoming session from pinned peer {peer_tls_id}:\n{}",
+            format_offer_summary(&peer_info, &offer)
+        );
+        println!("  Decision    : AUTO-ACCEPT");
+        println!("Session completed: accepted=true");
+        Ok(())
+    } else if auto_reject {
+        println!(
+            "\nIncoming session from peer {peer_tls_id}:\n{}",
+            format_offer_summary(&peer_info, &offer)
+        );
+        println!("  Decision    : AUTO-REJECT");
+        println!("Session completed: accepted=false");
+        Err(reject_reason.or_else(|| Some("Rejected by receiver policy".to_string())))
+    } else if let Some(broker) = broker {
+        let summary = format!(
+            "Incoming session from peer {peer_tls_id}:\n{}",
+            format_offer_summary(&peer_info, &offer)
+        );
+        let res = broker.request_approval(summary).await;
+        println!("Session completed: accepted={}", res.is_ok());
+        res
+    } else {
+        Err(Some("Approval handler unavailable".to_string()))
+    }
+}
+
+struct SendMetadataArgs {
     connect: SocketAddr,
     cert: PathBuf,
     key: PathBuf,
     peer_fingerprint: String,
     name: String,
-    file: Option<PathBuf>,
     offer_name: String,
     offer_size: u64,
     note: Option<String>,
@@ -381,15 +649,14 @@ struct SendArgs {
     ping: bool,
 }
 
-async fn run_send(args: SendArgs) -> Result<(), String> {
+async fn run_send_metadata_only(args: SendMetadataArgs) -> Result<(), String> {
     let bundle = load_pem_files(&args.cert, &args.key)
         .map_err(|e| format!("failed to load sender credentials: {e}"))?;
     let expected_peer = DeviceId::from_hex(&args.peer_fingerprint)
         .map_err(|e| format!("invalid --peer-fingerprint: {e}"))?;
     let local_device = make_device_info(bundle.device_id, &args.name)?;
 
-    let file_meta =
-        build_offer_file_metadata(args.file.as_ref(), &args.offer_name, args.offer_size)?;
+    let file_meta = build_offer_file_metadata(None, &args.offer_name, args.offer_size)?;
     let total_size_bytes = file_meta.size_bytes;
     let transfer_id =
         TransferId::new_random().map_err(|e| format!("failed to generate TransferId: {e}"))?;
@@ -399,16 +666,10 @@ async fn run_send(args: SendArgs) -> Result<(), String> {
         files: vec![file_meta],
         total_size_bytes,
         note: args.note,
+        preferred_chunk_size_bytes: None,
     };
 
-    let bind_addr: SocketAddr = if args.connect.is_ipv6() {
-        "[::]:0".parse().map_err(|e| format!("addr parse: {e}"))?
-    } else {
-        "0.0.0.0:0"
-            .parse()
-            .map_err(|e| format!("addr parse: {e}"))?
-    };
-
+    let bind_addr = ephemeral_bind_for(args.connect)?;
     let client = MeshDropClient::bind(bind_addr, bundle.clone_bundle(), local_device)
         .map_err(|e| format!("failed to bind QUIC sender endpoint: {e}"))?;
 
@@ -455,6 +716,303 @@ async fn run_send(args: SendArgs) -> Result<(), String> {
     conn.close(b"sender complete");
     client.shutdown().await;
     Ok(())
+}
+
+struct SendFilesArgs {
+    connect: SocketAddr,
+    cert: PathBuf,
+    key: PathBuf,
+    peer_fingerprint: String,
+    name: String,
+    files: Vec<PathBuf>,
+    chunk_size: u32,
+    max_concurrent_streams: usize,
+    state_dir: PathBuf,
+    note: Option<String>,
+    timeout_secs: u64,
+}
+
+async fn run_send_files(args: SendFilesArgs) -> Result<(), String> {
+    validate_chunk_size(args.chunk_size)
+        .map_err(|e| format!("invalid --chunk-size {}: {e}", args.chunk_size))?;
+    let expected_peer = DeviceId::from_hex(&args.peer_fingerprint)
+        .map_err(|e| format!("invalid --peer-fingerprint: {e}"))?;
+    let bundle = load_pem_files(&args.cert, &args.key)
+        .map_err(|e| format!("failed to load sender credentials: {e}"))?;
+    let local_device = make_device_info(bundle.device_id, &args.name)?;
+
+    let cfg = TransferExecutionConfig {
+        chunk_size_bytes: args.chunk_size,
+        max_concurrent_streams: args
+            .max_concurrent_streams
+            .clamp(1, MAX_CONCURRENT_DATA_STREAMS),
+        limits: SessionLimits::default(),
+        sender_state_dir: Some(args.state_dir.clone()),
+    };
+
+    let files = args.files;
+    let note = args.note;
+    execute_sender_cli_session(
+        args.connect,
+        expected_peer,
+        bundle,
+        local_device,
+        args.timeout_secs,
+        args.state_dir,
+        |conn, ctrl_rx, prog_tx| async move {
+            conn.send_files(files, note, cfg, Some(ctrl_rx), Some(prog_tx))
+                .await
+        },
+    )
+    .await
+}
+
+struct ResumeArgs {
+    connect: SocketAddr,
+    cert: PathBuf,
+    key: PathBuf,
+    transfer_id: String,
+    peer_fingerprint: Option<String>,
+    name: String,
+    state_dir: PathBuf,
+    max_concurrent_streams: usize,
+    timeout_secs: u64,
+}
+
+async fn run_resume(args: ResumeArgs) -> Result<(), String> {
+    let transfer_id = TransferId::from_hex(&args.transfer_id)
+        .map_err(|e| format!("invalid --transfer-id: {e}"))?;
+    let store = meshdrop_storage::SenderStateStore::open_or_create(&args.state_dir)
+        .map_err(|e| format!("failed to open sender state store: {e}"))?;
+    let record = store
+        .load(transfer_id)
+        .map_err(|e| format!("failed to load resume record for {transfer_id}: {e}"))?;
+
+    let expected_peer = if let Some(fp) = args.peer_fingerprint.as_deref() {
+        let parsed =
+            DeviceId::from_hex(fp).map_err(|e| format!("invalid --peer-fingerprint: {e}"))?;
+        if parsed != record.receiver_device_id {
+            return Err(format!(
+                "--peer-fingerprint {parsed} disagrees with saved receiver {}",
+                record.receiver_device_id
+            ));
+        }
+        parsed
+    } else {
+        record.receiver_device_id
+    };
+
+    let bundle = load_pem_files(&args.cert, &args.key)
+        .map_err(|e| format!("failed to load sender credentials: {e}"))?;
+    if bundle.device_id != record.sender_device_id {
+        return Err(format!(
+            "sender certificate {} does not match recorded sender {}",
+            bundle.device_id, record.sender_device_id
+        ));
+    }
+    let local_device = make_device_info(bundle.device_id, &args.name)?;
+
+    let cfg = TransferExecutionConfig {
+        chunk_size_bytes: record.chunk_size_bytes,
+        max_concurrent_streams: args
+            .max_concurrent_streams
+            .clamp(1, MAX_CONCURRENT_DATA_STREAMS),
+        limits: SessionLimits::default(),
+        sender_state_dir: Some(args.state_dir.clone()),
+    };
+
+    execute_sender_cli_session(
+        args.connect,
+        expected_peer,
+        bundle,
+        local_device,
+        args.timeout_secs,
+        args.state_dir,
+        |conn, ctrl_rx, prog_tx| async move {
+            conn.resume_transfer(transfer_id, cfg, Some(ctrl_rx), Some(prog_tx))
+                .await
+        },
+    )
+    .await
+}
+
+async fn execute_sender_cli_session<F, Fut>(
+    connect: SocketAddr,
+    expected_peer: DeviceId,
+    bundle: meshdrop_transport::CertificateBundle,
+    local_device: DeviceInfo,
+    timeout_secs: u64,
+    state_dir: PathBuf,
+    run_op: F,
+) -> Result<(), String>
+where
+    F: FnOnce(
+        Arc<meshdrop_transport::PeerConnection>,
+        mpsc::Receiver<meshdrop_transport::LocalControlCommand>,
+        mpsc::Sender<TransferProgressEvent>,
+    ) -> Fut,
+    Fut: Future<Output = Result<SenderTransferOutcome, meshdrop_transport::TransportError>>,
+{
+    let bind_addr = ephemeral_bind_for(connect)?;
+    let client = MeshDropClient::bind_phase2(bind_addr, bundle, local_device)
+        .map_err(|e| format!("failed to bind QUIC sender endpoint: {e}"))?;
+
+    println!(
+        "Connecting to {} (expected fingerprint {})...",
+        connect,
+        expected_peer.short_hex()
+    );
+    let timeout = Duration::from_secs(timeout_secs.max(1));
+    let conn = Arc::new(
+        client
+            .connect(connect, expected_peer, timeout)
+            .await
+            .map_err(|e| format!("connection failed: {e}"))?,
+    );
+
+    let (ctrl_handle, ctrl_rx) = TransferControlHandle::channel();
+    let (prog_tx, prog_rx) = mpsc::channel::<TransferProgressEvent>(64);
+
+    let signal_task = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            println!("\nCtrl+C received: requesting clean transfer pause...");
+            ctrl_handle
+                .pause(Some("Interrupted by sender Ctrl+C".to_string()))
+                .await;
+        }
+    });
+    let prog_task = tokio::spawn(print_progress_loop("Send", prog_rx));
+
+    let res = run_op(Arc::clone(&conn), ctrl_rx, prog_tx).await;
+    signal_task.abort();
+    let _ = prog_task.await;
+
+    let result = match res {
+        Ok(outcome) => report_sender_outcome(&outcome, &state_dir),
+        Err(err) => Err(format!("file transfer failed: {err}")),
+    };
+
+    conn.close(b"sender complete");
+    client.shutdown().await;
+    result
+}
+
+fn report_sender_outcome(outcome: &SenderTransferOutcome, state_dir: &Path) -> Result<(), String> {
+    println!("Connected & authenticated:");
+    println!("  Peer Name   : {}", outcome.peer_device.name);
+    println!("  Peer ID     : {}", outcome.peer_device.device_id);
+    println!("  Platform    : {}", outcome.peer_device.platform);
+    println!("  Negotiated  : v{}", outcome.negotiated.version);
+    println!("  Transfer ID : {}", outcome.transfer_id);
+    println!("  Chunk Size  : {} bytes", outcome.chunk_size_bytes);
+    match &outcome.status {
+        SenderTransferStatus::Completed(c) => {
+            let rate = format_throughput(&outcome.progress);
+            println!("  Status      : COMPLETED");
+            println!(
+                "  Verified    : {} file(s), {} bytes in {:.3} s ({rate})",
+                c.verified_files,
+                c.total_bytes_verified,
+                outcome.duration.as_secs_f64()
+            );
+            for file in &outcome.files {
+                let hash_hex = file
+                    .metadata
+                    .blake3_hash
+                    .map(hex_32)
+                    .unwrap_or_else(|| "none".to_string());
+                println!(
+                    "    - {} ({} bytes, blake3={hash_hex})",
+                    file.metadata.relative_path, file.metadata.size_bytes
+                );
+            }
+            Ok(())
+        }
+        SenderTransferStatus::Rejected(r) => {
+            let reason = r.reason.as_deref().unwrap_or("no reason given");
+            println!("  Status      : REJECTED ({reason})");
+            Err(format!("transfer rejected by receiver: {reason}"))
+        }
+        SenderTransferStatus::Paused {
+            reason,
+            acknowledged_bytes,
+        } => {
+            println!(
+                "  Status      : PAUSED ({})",
+                reason.as_deref().unwrap_or("checkpoint saved")
+            );
+            println!("  Acked Bytes : {acknowledged_bytes}");
+            println!(
+                "  Resume Hint : meshdrop-cli resume --transfer-id {} --state-dir {}",
+                outcome.transfer_id,
+                state_dir.display()
+            );
+            Ok(())
+        }
+        SenderTransferStatus::Cancelled { reason } => {
+            let msg = reason.as_deref().unwrap_or("cancelled");
+            println!("  Status      : CANCELLED ({msg})");
+            Err(format!("transfer cancelled: {msg}"))
+        }
+    }
+}
+
+async fn print_progress_loop(role: &'static str, mut rx: mpsc::Receiver<TransferProgressEvent>) {
+    let mut last_print = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+    let mut printed_transfer_id = false;
+    while let Some(ev) = rx.recv().await {
+        if !printed_transfer_id {
+            println!("  Transfer ID : {}", ev.transfer_id);
+            printed_transfer_id = true;
+        }
+        let file_done = ev.file_verified_bytes >= ev.file_size_bytes;
+        if file_done || last_print.elapsed() >= Duration::from_millis(150) {
+            let pct = ev
+                .overall
+                .fraction()
+                .map_or(100.0, |f| (f * 100.0).clamp(0.0, 100.0));
+            let rate = format_throughput(&ev.overall);
+            let eta = ev
+                .overall
+                .eta()
+                .map_or_else(|| "N/A".to_string(), |d| format!("{:.1}s", d.as_secs_f64()));
+            println!(
+                "  [{role}] {}/{} files | {} | {pct:.1}% ({}/{} B) | {rate} | ETA {eta}",
+                ev.completed_files,
+                ev.total_files,
+                ev.filename,
+                ev.overall.verified_bytes,
+                ev.overall.total_bytes
+            );
+            let _ = io::stdout().flush();
+            last_print = Instant::now();
+        }
+    }
+}
+
+fn format_throughput(metrics: &ProgressMetrics) -> String {
+    metrics.throughput_bytes_per_sec().map_or_else(
+        || "N/A".to_string(),
+        |bps| format!("{:.2} MB/s", bps / (1024.0 * 1024.0)),
+    )
+}
+
+fn hex_32(bytes: [u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn ephemeral_bind_for(connect: SocketAddr) -> Result<SocketAddr, String> {
+    if connect.is_ipv6() {
+        "[::]:0".parse().map_err(|e| format!("addr parse: {e}"))
+    } else {
+        "0.0.0.0:0".parse().map_err(|e| format!("addr parse: {e}"))
+    }
 }
 
 fn make_device_info(device_id: DeviceId, name: &str) -> Result<DeviceInfo, String> {

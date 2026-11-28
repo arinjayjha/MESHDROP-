@@ -99,6 +99,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }],
             total_size_bytes: 1_048_576,
             note: None,
+            preferred_chunk_size_bytes: None,
         };
         let outcome = conn.run_sender_offer(offer, true).await?;
         connect_ms.push(outcome.metrics.quic_tls_connect.as_secs_f64() * 1000.0);

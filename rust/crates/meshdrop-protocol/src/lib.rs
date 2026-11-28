@@ -3,18 +3,27 @@
 //! All network inputs are treated as untrusted and validated strictly on decode.
 
 pub mod codec;
+pub mod data_plane;
 pub mod error;
 pub mod messages;
 
 pub use codec::{FrameCodec, DEFAULT_MAX_FRAME_SIZE};
+pub use data_plane::{
+    read_stream_frame_into, write_chunk_frame, ChunkFrameHeader, FileStreamHeader, StreamFrameItem,
+    StreamTrailer, CHUNK_FRAME_MAGIC, CHUNK_HEADER_LEN, FILE_STREAM_HEADER_LEN, FILE_STREAM_MAGIC,
+    STREAM_END_MAGIC, STREAM_TRAILER_LEN,
+};
 pub use error::ProtocolError;
 pub use meshdrop_core::{
-    negotiate_capabilities, CoreError, DeviceId, DeviceInfo, FileMetadata, HashAlgorithm,
-    NegotiatedCapabilities, PeerCapabilities, ProtocolFeature, ProtocolVersion, TransferId,
+    negotiate_capabilities, ChunkBitmap, ChunkGeometry, CoreError, DeviceId, DeviceInfo, FileId,
+    FileMetadata, FileResumeState, FileResumeStatus, HashAlgorithm, NegotiatedCapabilities,
+    PeerCapabilities, ProtocolFeature, ProtocolVersion, TransferId,
 };
 pub use messages::{
     ClientHello, ControlMessage, Ping, Pong, ProtocolErrorCode, ProtocolErrorMessage, ServerHello,
-    TransferAccept, TransferOffer, TransferReject, MAX_FILES_PER_OFFER, MAX_NOTE_LEN,
+    TransferAccept, TransferCancel, TransferComplete, TransferFailure, TransferOffer,
+    TransferPause, TransferProgress, TransferReject, TransferResumeRequest, TransferResumeResponse,
+    MAX_FILES_PER_OFFER, MAX_NOTE_LEN,
 };
 
 #[cfg(test)]
@@ -51,14 +60,21 @@ mod tests {
             ],
             total_size_bytes: 1536,
             note: Some("Phase 1.6 test offer".to_string()),
+            preferred_chunk_size_bytes: Some(256 * 1024),
         }
     }
 
     #[tokio::test]
     async fn roundtrip_all_control_messages() {
         let codec = FrameCodec::default();
-        let caps = PeerCapabilities::phase1_default();
+        let caps = PeerCapabilities::phase2_default();
         let negotiated = negotiate_capabilities(&caps, &caps).expect("negotiate default");
+        let tid = TransferId::from_bytes([7u8; 16]);
+        let digest = [0x42u8; 32];
+
+        let mut bitmap = ChunkBitmap::new_empty(3).expect("bm");
+        bitmap.mark_verified(0).expect("mark 0");
+        bitmap.mark_verified(2).expect("mark 2");
 
         let messages = vec![
             ControlMessage::ClientHello(ClientHello {
@@ -76,11 +92,59 @@ mod tests {
             }),
             ControlMessage::TransferOffer(sample_offer()),
             ControlMessage::TransferAccept(TransferAccept {
-                transfer_id: TransferId::from_bytes([7u8; 16]),
+                transfer_id: tid,
+                chunk_size_bytes: 256 * 1024,
             }),
             ControlMessage::TransferReject(TransferReject {
-                transfer_id: TransferId::from_bytes([7u8; 16]),
+                transfer_id: tid,
                 reason: Some("Declined by user".to_string()),
+            }),
+            ControlMessage::TransferResumeRequest(TransferResumeRequest {
+                transfer_id: tid,
+                sender_device_id: DeviceId::from_bytes([1u8; 32]),
+                canonical_offer_digest: digest,
+                protocol_version: ProtocolVersion::V1_1,
+            }),
+            ControlMessage::TransferResumeResponse(TransferResumeResponse {
+                transfer_id: tid,
+                canonical_offer_digest: digest,
+                resumable: true,
+                chunk_size_bytes: Some(256 * 1024),
+                files: vec![FileResumeState {
+                    file_id: FileId::new(0),
+                    chunk_count: 3,
+                    verified_bitmap: bitmap.into_bytes(),
+                    verified_bytes: 256 * 1024 + 1024,
+                    status: FileResumeStatus::Partial,
+                }],
+                reason: None,
+            }),
+            ControlMessage::TransferProgress(TransferProgress {
+                transfer_id: tid,
+                file_id: FileId::new(0),
+                verified_chunks: 2,
+                verified_bytes: 257_024,
+                total_transfer_verified_bytes: 257_024,
+            }),
+            ControlMessage::TransferPause(TransferPause {
+                transfer_id: tid,
+                reason: Some("Paused by sender".to_string()),
+            }),
+            ControlMessage::TransferCancel(TransferCancel {
+                transfer_id: tid,
+                reason: Some("Cancelled by user".to_string()),
+            }),
+            ControlMessage::TransferComplete(TransferComplete {
+                transfer_id: tid,
+                verified_files: 2,
+                total_bytes_verified: 1536,
+            }),
+            ControlMessage::TransferFailure(TransferFailure {
+                transfer_id: tid,
+                file_id: Some(FileId::new(1)),
+                code: ProtocolErrorCode::DigestMismatch,
+                retryable: false,
+                message: "whole-file BLAKE3 mismatch".to_string(),
             }),
             ControlMessage::Ping(Ping {
                 nonce: 42,
@@ -105,6 +169,206 @@ mod tests {
                 .expect("decode valid frame");
             assert_eq!(decoded, msg);
         }
+    }
+
+    #[test]
+    fn resume_response_validation_rejects_malformed_bitmaps_and_invariants() {
+        let tid = TransferId::from_bytes([7u8; 16]);
+        let bad_non_resumable = TransferResumeResponse {
+            transfer_id: tid,
+            canonical_offer_digest: [0x11; 32],
+            resumable: false,
+            chunk_size_bytes: Some(65_536),
+            files: vec![],
+            reason: Some("not found".to_string()),
+        };
+        assert!(bad_non_resumable.validate().is_err());
+
+        let dirty_bitmap = TransferResumeResponse {
+            transfer_id: tid,
+            canonical_offer_digest: [0x11; 32],
+            resumable: true,
+            chunk_size_bytes: Some(65_536),
+            files: vec![FileResumeState {
+                file_id: FileId::new(0),
+                chunk_count: 1,
+                verified_bitmap: vec![0x02], // bit 1 is unused padding!
+                verified_bytes: 0,
+                status: FileResumeStatus::Pending,
+            }],
+            reason: None,
+        };
+        assert!(matches!(
+            dirty_bitmap.validate(),
+            Err(ProtocolError::Core(CoreError::InvalidBitmap(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn data_plane_stream_validates_headers_gaps_and_rejects_faults() {
+        let tid = TransferId::from_bytes([0x55; 16]);
+        let digest = [0xaa; 32];
+        let file_id = FileId::new(0);
+        let chunk_size = 64 * 1024;
+        // 2 chunks + 100-byte tail chunk -> 3 chunks total
+        let file_size = u64::from(chunk_size) * 2 + 100;
+        let geom = ChunkGeometry::new(file_size, chunk_size).expect("geom");
+
+        let chunk0 = vec![0x11u8; chunk_size as usize];
+        let chunk2 = vec![0x33u8; 100]; // chunk 1 skipped (already verified during resume!)
+
+        let hdr = FileStreamHeader {
+            transfer_id: tid,
+            canonical_offer_digest: digest,
+            file_id,
+            chunk_size_bytes: chunk_size,
+            flags: 0,
+        };
+        let mut wire = Vec::new();
+        hdr.write_to(&mut wire).await.expect("write hdr");
+
+        let c0_hdr = ChunkFrameHeader {
+            transfer_id: tid,
+            file_id,
+            chunk_index: 0,
+            offset_bytes: 0,
+            payload_len: chunk0.len() as u32,
+            chunk_blake3: *blake3::hash(&chunk0).as_bytes(),
+        };
+        write_chunk_frame(&mut wire, &c0_hdr, &chunk0)
+            .await
+            .expect("write c0");
+
+        let c2_hdr = ChunkFrameHeader {
+            transfer_id: tid,
+            file_id,
+            chunk_index: 2,
+            offset_bytes: u64::from(chunk_size) * 2,
+            payload_len: chunk2.len() as u32,
+            chunk_blake3: *blake3::hash(&chunk2).as_bytes(),
+        };
+        write_chunk_frame(&mut wire, &c2_hdr, &chunk2)
+            .await
+            .expect("write c2");
+
+        let trailer = StreamTrailer {
+            transfer_id: tid,
+            file_id,
+            chunks_sent: 2,
+        };
+        trailer.write_to(&mut wire).await.expect("write trailer");
+
+        // Happy-path read with gap (chunk 0 -> chunk 2 -> End)
+        let mut cursor = Cursor::new(&wire);
+        let parsed_hdr = FileStreamHeader::read_from(&mut cursor)
+            .await
+            .expect("read hdr");
+        assert_eq!(parsed_hdr, hdr);
+
+        let mut buf = Vec::new();
+        let mut last = None;
+        let item0 = read_stream_frame_into(&mut cursor, tid, file_id, &geom, last, &mut buf)
+            .await
+            .expect("read c0");
+        assert_eq!(item0, StreamFrameItem::Chunk(c0_hdr));
+        assert_eq!(buf, chunk0);
+        last = Some(0);
+
+        let item2 = read_stream_frame_into(&mut cursor, tid, file_id, &geom, last, &mut buf)
+            .await
+            .expect("read c2");
+        assert_eq!(item2, StreamFrameItem::Chunk(c2_hdr));
+        assert_eq!(buf, chunk2);
+        last = Some(2);
+
+        let end = read_stream_frame_into(&mut cursor, tid, file_id, &geom, last, &mut buf)
+            .await
+            .expect("read end");
+        assert_eq!(
+            end,
+            StreamFrameItem::End(StreamTrailer {
+                transfer_id: tid,
+                file_id,
+                chunks_sent: 2
+            })
+        );
+
+        // Fault 1: truncated stream before trailer
+        let truncated = &wire[..wire.len() - 10];
+        let mut c_trunc = Cursor::new(truncated);
+        let _ = FileStreamHeader::read_from(&mut c_trunc)
+            .await
+            .expect("hdr");
+        let _ = read_stream_frame_into(&mut c_trunc, tid, file_id, &geom, None, &mut buf)
+            .await
+            .expect("c0");
+        let _ = read_stream_frame_into(&mut c_trunc, tid, file_id, &geom, Some(0), &mut buf)
+            .await
+            .expect("c2");
+        assert!(matches!(
+            read_stream_frame_into(&mut c_trunc, tid, file_id, &geom, Some(2), &mut buf).await,
+            Err(ProtocolError::TruncatedStream(_))
+        ));
+
+        // Fault 2: corrupt chunk digest
+        let mut corrupt = wire.clone();
+        let corrupt_byte_idx = FILE_STREAM_HEADER_LEN + CHUNK_HEADER_LEN + 5;
+        corrupt[corrupt_byte_idx] ^= 0xff;
+        let mut c_bad = Cursor::new(&corrupt);
+        let _ = FileStreamHeader::read_from(&mut c_bad).await.expect("hdr");
+        assert!(matches!(
+            read_stream_frame_into(&mut c_bad, tid, file_id, &geom, None, &mut buf).await,
+            Err(ProtocolError::ChunkDigestMismatch { chunk_index: 0, .. })
+        ));
+
+        // Fault 3: oversized chunk payload rejected before allocating
+        let mut bad_stream = Vec::new();
+        hdr.write_to(&mut bad_stream).await.expect("hdr");
+        let huge_hdr = ChunkFrameHeader {
+            transfer_id: tid,
+            file_id,
+            chunk_index: 0,
+            offset_bytes: 0,
+            payload_len: u32::MAX,
+            chunk_blake3: [0u8; 32],
+        };
+        bad_stream.extend_from_slice(&huge_hdr.encode());
+        let mut c_huge = Cursor::new(&bad_stream);
+        let _ = FileStreamHeader::read_from(&mut c_huge).await.expect("hdr");
+        assert!(matches!(
+            read_stream_frame_into(&mut c_huge, tid, file_id, &geom, None, &mut buf).await,
+            Err(ProtocolError::ChunkTooLarge {
+                actual: u32::MAX,
+                ..
+            })
+        ));
+
+        // Fault 4: wrong transfer ID or file ID or duplicate chunk
+        let mut dup_stream = Vec::new();
+        hdr.write_to(&mut dup_stream).await.expect("hdr");
+        write_chunk_frame(&mut dup_stream, &c0_hdr, &chunk0)
+            .await
+            .expect("c0");
+        write_chunk_frame(&mut dup_stream, &c0_hdr, &chunk0)
+            .await
+            .expect("dup c0");
+        let mut c_dup = Cursor::new(&dup_stream);
+        let _ = FileStreamHeader::read_from(&mut c_dup).await.expect("hdr");
+        let _ = read_stream_frame_into(&mut c_dup, tid, file_id, &geom, None, &mut buf)
+            .await
+            .expect("first c0");
+        assert!(matches!(
+            read_stream_frame_into(&mut c_dup, tid, file_id, &geom, Some(0), &mut buf).await,
+            Err(ProtocolError::DuplicateChunk(0))
+        ));
+
+        // Fault 5: invalid stream magic
+        let mut bad_hdr = [0u8; FILE_STREAM_HEADER_LEN];
+        bad_hdr[..4].copy_from_slice(b"NOPE");
+        assert!(matches!(
+            FileStreamHeader::decode(&bad_hdr),
+            Err(ProtocolError::InvalidStreamHeader(_))
+        ));
     }
 
     #[tokio::test]
@@ -216,9 +480,9 @@ mod tests {
         let caps = PeerCapabilities::phase1_default();
         let missing_neg = ServerHello {
             accepted: true,
-            version: ProtocolVersion::CURRENT,
+            version: ProtocolVersion::V1_0,
             device: sample_device(2, "Recv"),
-            capabilities: caps.clone(),
+            capabilities: caps,
             negotiated: None,
             rejection_reason: None,
         };

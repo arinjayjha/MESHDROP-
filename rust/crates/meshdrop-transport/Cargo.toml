@@ -11,8 +11,10 @@ description = "QUIC/TLS transport layer and peer connection management for MeshD
 workspace = true
 
 [dependencies]
+blake3.workspace = true
 meshdrop-core = { path = "../meshdrop-core" }
 meshdrop-protocol = { path = "../meshdrop-protocol" }
+meshdrop-storage = { path = "../meshdrop-storage" }
 quinn.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
