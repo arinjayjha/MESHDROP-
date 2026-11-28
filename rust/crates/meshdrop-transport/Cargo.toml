@@ -1,0 +1,22 @@
+[package]
+name = "meshdrop-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "QUIC/TLS transport layer and peer connection management for MeshDrop."
+
+[lints]
+workspace = true
+
+[dependencies]
+meshdrop-core = { path = "../meshdrop-core" }
+meshdrop-protocol = { path = "../meshdrop-protocol" }
+quinn.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

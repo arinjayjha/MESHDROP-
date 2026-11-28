@@ -1,0 +1,14 @@
+[package]
+name = "meshdrop-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Chunked file I/O, temporary file management, atomic commits, and BLAKE3 verification."
+
+[lints]
+workspace = true
+
+[dependencies]
+# Phase 2 will add blake3, tokio, and meshdrop-core when chunked file storage starts.

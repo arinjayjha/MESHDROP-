@@ -1,0 +1,33 @@
+# MeshDrop Documentation Index
+
+Welcome to the MeshDrop engineering documentation. All documentation is maintained alongside code changes.
+
+## Core Documents
+
+| Document | Purpose | Status |
+| :--- | :--- | :--- |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | System architecture, crate status, and Phase 1.6 freeze | Phase 1.6 |
+| [SYSTEM_DESIGN.md](SYSTEM_DESIGN.md) | Safe orchestration, `Transfer` state machine, resource limits & Phase 2 storage contract | Phase 1.6 |
+| [PROTOCOL.md](PROTOCOL.md) | Capability model, `MDCO-v1` offer digest + golden vector & Phase 2 protocol design | Phase 1.6 |
+| [SECURITY.md](SECURITY.md) | TLS 1.3 mTLS, safe defaults, approval isolation & 3-layer path model | Phase 1.6 |
+| [THREAT_MODEL.md](THREAT_MODEL.md) | Trust boundaries, STRIDE mitigations & test coverage | Phase 1.6 |
+| [TESTING.md](TESTING.md) | Automated unit/integration/E2E suite (53 tests) & two-PC guide | Phase 1.6 |
+| [PERFORMANCE.md](PERFORMANCE.md) | Measured Phase 1 QUIC/TLS baseline & methodology | Phase 1 |
+| [ROADMAP.md](ROADMAP.md) | Phased delivery plan (Phases 0–9) & Phase 1.6 completion gate | Phase 1.6 |
+| [DEVELOPMENT_LOG.md](DEVELOPMENT_LOG.md) | Chronological session-by-session engineering log | Active |
+| [CHANGELOG.md](CHANGELOG.md) | Versioned release and milestone changelog | Active |
+
+## Planned Documents (Upcoming Phases)
+
+- `DATABASE_SCHEMA.md` — Room / SQLite schema for transfer history and trusted peers (Phase 4)
+- `API_REFERENCE.md` — UniFFI & Rust public API reference (Phase 4/6)
+- `DEPLOYMENT.md` — Release build, signing, and distribution guide (Phase 8)
+
+## Architecture Decision Records (ADRs)
+
+- [ADR-0001: Project Architecture & Monorepo Structure](decisions/ADR-0001-project-architecture.md)
+- [ADR-0002: Wire Serialization Format (CBOR) and Length-Prefixed Framing](decisions/ADR-0002-wire-protocol-cbor-framing.md)
+- [ADR-0003: TLS 1.3 Mutual Authentication and Certificate Fingerprint Pinning](decisions/ADR-0003-mtls-fingerprint-verification.md)
+- [ADR-0004: Session Hardening, Bounded Admission Control, and CSPRNG TransferId](decisions/ADR-0004-session-hardening-and-transfer-id.md)
+- [ADR-0005: Phase 2 Stream Multiplexing and Crash-Consistent Storage Contract](decisions/ADR-0005-phase2-stream-and-storage-contract.md)
+- [ADR-0006: Deterministic Offer Digest (MDCO-v1), Capability Model, Safe Orchestration, and Storage Safety](decisions/ADR-0006-canonical-offer-capabilities-and-storage-safety.md)

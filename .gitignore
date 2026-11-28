@@ -1,0 +1,28 @@
+# Rust
+/rust/target/
+**/*.rs.bk
+*.pdb
+
+# Android / Gradle / IntelliJ
+/android/.gradle/
+/android/build/
+/android/**/build/
+/android/.idea/
+/android/local.properties
+*.iml
+*.apk
+*.aab
+*.ap_
+*.dex
+.cxx/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+
+# Local test artifacts & temp transfers
+*.meshdrop.tmp
+/tmp/

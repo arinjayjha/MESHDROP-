@@ -1,0 +1,17 @@
+[package]
+name = "meshdrop-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "UniFFI bindings exposing the MeshDrop Rust engine to Kotlin/Android and future clients."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+# Phase 4 will add UniFFI and core/transport/storage bindings.

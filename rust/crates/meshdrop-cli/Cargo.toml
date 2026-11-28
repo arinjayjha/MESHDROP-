@@ -1,0 +1,21 @@
+[package]
+name = "meshdrop-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Command-line interface for testing and desktop peer-to-peer transfers with MeshDrop."
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3.workspace = true
+clap.workspace = true
+meshdrop-core = { path = "../meshdrop-core" }
+meshdrop-protocol = { path = "../meshdrop-protocol" }
+meshdrop-transport = { path = "../meshdrop-transport" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
