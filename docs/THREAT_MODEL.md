@@ -1,7 +1,7 @@
 # MeshDrop Threat Model
 
-**Status:** Phase 2 Complete  
-**Last Updated:** 2026-11-28
+**Status:** Phase 2.1 Stabilized  
+**Last Updated:** 2026-11-29
 
 ---
 
@@ -24,6 +24,6 @@
 | **Capability downgrade / incompatible feature confusion** | Spoofing / Tampering | **Implemented & Tested (1.6–2):** Explicit `PeerCapabilities` negotiation (`1.0` & `1.1`) verified by both peers. |
 | **Illegal transfer state transitions** | Tampering | **Implemented & Tested (1.6–2):** Pure `Transfer` state machine enforcing legal transitions and `(DeviceId, TransferId, offer_digest)` binding. |
 | **Slow-loris / flood / predictable TransferId / unsafe auto-accept / ADS paths** | DoS / Spoofing / Tampering | **Implemented & Tested (1.5–2):** `AdmissionController`, `SessionLimits`, `getrandom` `TransferId`, pinned `--auto-accept`, and portable path checks. |
-| **TOCTOU symlink/junction escape between check and write** | Tampering / EoP | **Implemented & Tested (Phase 2):** Handle-relative `cap-std::fs::Dir` operations + `FILE_FLAG_OPEN_REPARSE_POINT` check on Windows (tested with NTFS `mklink /J` junctions). |
-| **Corrupted chunks, truncated streams, bitmap OOM bombs, or silent overwrite** | Tampering / DoS / Integrity | **Implemented & Tested (Phase 2):** Pre-allocation frame/bitmap caps (`1 MiB` bitmap / `2 MiB` manifest), per-chunk + whole-file BLAKE3 verification, adversarial wire fault tests, and atomic non-overwriting `hard_link`/`create_new` commit. |
-| **Windows Defender lock / partial manifest corruption / disk exhaustion** | Availability / Integrity | **Implemented & Tested (Phase 2):** `payload_blake3`-verified `manifest.cbor` + Windows sharing-violation retries, staging quotas, preflight free-space checks (`fs4`), and 7-point `FaultPoint` crash recovery tests. |
+| **TOCTOU symlink/junction escape between check and write** | Tampering / EoP | **Implemented & Tested (Phase 2–2.1):** Handle-relative `cap-std::fs::Dir` operations + ancestor dangling-symlink/reparse walk + `FILE_FLAG_OPEN_REPARSE_POINT` check on Windows (tested on both `StorageManager` and `SenderStateStore` with NTFS `mklink /J` junctions). |
+| **Corrupted chunks, truncated streams, bitmap OOM bombs, or silent overwrite** | Tampering / DoS / Integrity | **Implemented & Tested (Phase 2–2.1):** Pre-allocation frame/bitmap caps (`1 MiB` bitmap / `2 MiB` manifest), MAC-authenticated `.chunks.idx` sidecar (`49 B`/chunk), per-chunk + whole-file BLAKE3 verification, malformed control validation (`TransferResumeRequest`, `TransferProgress`), atomic non-overwriting `hard_link`/`create_new` commit (`<= 255` UTF-8 byte candidates), and ordered cancel handshake (`QUIC_RESET_CANCELLED`). |
+| **Slow-loris `Ping`/`Pong` keepalive stalls, unapproved-offer slot starvation, global RAM blowup, or TOCTOU quota race** | DoS / Availability | **Implemented & Tested (Phase 2.1):** Payload-only `transfer_inactivity_timeout` (`Ping`/`Pong` never extend), isolated `max_pending_approvals` (`8`) vs `max_active_transfers` (`4`), shared global `ChunkBufferBudget` (`32 MiB` RAII leases) + bounded `quinn` windows (`4 MiB`/`16 MiB`), atomic `QuotaCoordinator` + `PendingQuotaGuard`, and crash-resumable multi-file `finalize_transfer()` with pre-commit intent (`CommitState::Verifying`/`Committing`). |

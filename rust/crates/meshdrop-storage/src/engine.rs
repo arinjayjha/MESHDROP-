@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cap_std::fs::Dir;
@@ -15,9 +16,11 @@ use meshdrop_core::{
 };
 use tracing::{debug, warn};
 
+use crate::chunk_index::{expected_chunk_index_size_bytes, ChunkHashIndexFile};
 use crate::fs_safety::{
-    atomic_write_and_replace, finalize_non_colliding, open_staging_data_file, try_acquire_dir_lock,
-    verify_child_not_reparse_or_symlink, VerifiedDestination,
+    atomic_write_and_replace, finalize_non_colliding, find_first_available_candidate,
+    open_staging_data_file, try_acquire_dir_lock, verify_child_not_reparse_or_symlink,
+    VerifiedDestination,
 };
 use crate::manifest::{
     CommitState, FileCommitStatus, TransferManifest, DEFAULT_STAGING_TTL_MS, MANIFEST_FILENAME,
@@ -46,12 +49,18 @@ pub enum FaultPoint {
     BeforeManifestWrite,
     /// Fail after writing `manifest.cbor.tmp`, before atomic replacement of `manifest.cbor`.
     DuringManifestReplace,
+    /// Fail after persisting `CommitState::Verifying` before transitioning to `Committing`.
+    AfterEnteringVerifying,
+    /// Fail after persisting `CommitState::Committing` before finalizing files.
+    AfterEnteringCommitting,
     /// Fail before whole-file BLAKE3 verification on staging file.
     BeforeWholeFileVerify,
     /// Fail after whole-file verification, before atomic destination commit.
     BeforeFileFinalize,
     /// Fail after destination commit, before updating manifest to `Finalized`.
     AfterFileFinalizeBeforeManifestUpdate,
+    /// Fail after all files `Finalized` before persisting `CommitState::Committed`.
+    BeforeFinalCommitUpdate,
 }
 
 /// Configuration for [`StorageManager`].
@@ -112,6 +121,8 @@ pub struct DurableProgressSnapshot {
     pub file_verified_chunks: u64,
     /// Durably verified bytes for `file_id`.
     pub file_verified_bytes: u64,
+    /// Aggregate durably verified chunks across all files in this transfer.
+    pub total_verified_chunks: u64,
     /// Aggregate durably verified bytes across all files in this transfer.
     pub total_verified_bytes: u64,
 }
@@ -150,10 +161,36 @@ struct PendingChunk {
     chunk_blake3: [u8; 32],
 }
 
+#[derive(Default)]
+struct QuotaCoordinator {
+    pending: HashMap<TransferId, (DeviceId, u64)>,
+}
+
+/// RAII staging quota reservation held between offer preflight/approval and
+/// durable manifest creation inside `.meshdrop-staging`.
+pub struct PendingQuotaGuard {
+    transfer_id: TransferId,
+    quota: Arc<Mutex<QuotaCoordinator>>,
+    armed: bool,
+}
+
+impl Drop for PendingQuotaGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut guard = self
+                .quota
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.pending.remove(&self.transfer_id);
+        }
+    }
+}
+
 /// Owns destination containment, staging quota enforcement, disk-space validation,
 /// and per-transfer session creation/resume recovery.
 pub struct StorageManager {
     config: StorageConfig,
+    quota: Arc<Mutex<QuotaCoordinator>>,
 }
 
 impl StorageManager {
@@ -163,7 +200,10 @@ impl StorageManager {
     /// Returns [`StorageError`] if `dest_root` or `.meshdrop-staging` is unsafe or uncreatable.
     pub fn open(config: StorageConfig) -> Result<Self, StorageError> {
         let _verified = VerifiedDestination::open_or_create(&config.dest_root)?;
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            quota: Arc::new(Mutex::new(QuotaCoordinator::default())),
+        })
     }
 
     /// Returns a reference to this manager's configuration.
@@ -238,12 +278,27 @@ impl StorageManager {
         Ok(report)
     }
 
-    /// Computes staging quota usage across incomplete transfers in `.meshdrop-staging/`.
+    /// Computes staging quota usage across incomplete transfers in `.meshdrop-staging/`
+    /// plus active in-memory pending reservations.
     ///
     /// # Errors
     /// Returns [`StorageError`] if destination verification fails.
     pub fn staging_usage(&self, peer_id: Option<DeviceId>) -> Result<StagingUsage, StorageError> {
         let dest = VerifiedDestination::open_or_create(&self.config.dest_root)?;
+        let quota_guard = self
+            .quota
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.staging_usage_unlocked(&dest, &quota_guard, peer_id, None)
+    }
+
+    fn staging_usage_unlocked(
+        &self,
+        dest: &VerifiedDestination,
+        quota: &QuotaCoordinator,
+        peer_id: Option<DeviceId>,
+        exclude_transfer_id: Option<TransferId>,
+    ) -> Result<StagingUsage, StorageError> {
         let mut usage = StagingUsage::default();
         let now_ms = current_unix_ms();
 
@@ -256,6 +311,9 @@ impl StorageManager {
             let Ok(tid) = TransferId::from_hex(name) else {
                 continue;
             };
+            if Some(tid) == exclude_transfer_id {
+                continue;
+            }
             let Ok(Some(tdir)) = dest.open_existing_transfer_dir(tid) else {
                 continue;
             };
@@ -279,14 +337,28 @@ impl StorageManager {
             }
         }
 
+        for (tid, (res_peer, res_bytes)) in &quota.pending {
+            if Some(*tid) == exclude_transfer_id {
+                continue;
+            }
+            usage.aggregate_reserved_bytes =
+                usage.aggregate_reserved_bytes.saturating_add(*res_bytes);
+            if Some(*res_peer) == peer_id {
+                usage.peer_reserved_bytes = usage.peer_reserved_bytes.saturating_add(*res_bytes);
+            }
+        }
+
         Ok(usage)
     }
 
-    /// Performs early quota, flat-filename, digest, and disk-space validation for an incoming
-    /// Phase 2 `TransferOffer` BEFORE prompting the user for interactive approval.
+    /// Performs early quota, flat-filename, digest, manifest-size, and disk-space validation
+    /// for an incoming Phase 2 `TransferOffer` BEFORE prompting the user for approval.
+    ///
+    /// Prefer [`StorageManager::preflight_and_reserve_offer`] when holding a pending offer across
+    /// interactive approval so concurrent incoming offers cannot double-spend available quota.
     ///
     /// # Errors
-    /// Returns [`StorageError`] if offer fails validation, quotas, or disk space limits.
+    /// Returns [`StorageError`] if offer fails validation, quotas, manifest bounds, or disk space limits.
     pub fn preflight_check_offer(
         &self,
         authenticated_peer_id: DeviceId,
@@ -294,31 +366,74 @@ impl StorageManager {
         total_size_bytes: u64,
         chunk_size_bytes: u32,
     ) -> Result<(), StorageError> {
-        let mut total_chunks: u64 = 0;
-        for file in files {
-            validate_flat_filename(&file.relative_path)?;
-            if file.blake3_hash.is_none() {
-                return Err(StorageError::OfferValidation(format!(
-                    "file '{}' missing required Phase 2 whole-file BLAKE3 digest",
-                    file.relative_path
-                )));
-            }
-            let geom = ChunkGeometry::new(file.size_bytes, chunk_size_bytes)?;
-            total_chunks = total_chunks.saturating_add(geom.chunk_count());
-        }
+        let tid = TransferId::new_random()?;
+        let _guard = self.preflight_and_reserve_offer(
+            tid,
+            authenticated_peer_id,
+            files,
+            total_size_bytes,
+            chunk_size_bytes,
+        )?;
+        Ok(())
+    }
 
-        let estimated_manifest = (total_chunks as usize)
-            .saturating_mul(42)
-            .saturating_add(2048);
-        if estimated_manifest > self.config.limits.max_manifest_size_bytes {
-            return Err(StorageError::ManifestTooLarge {
-                actual: estimated_manifest,
-                max: self.config.limits.max_manifest_size_bytes,
-            });
-        }
+    /// Validates filenames, digests, exact manifest encoding size, quotas, and available disk space
+    /// atomically under the staging quota lock and reserves pending capacity until converted to a
+    /// live session via [`StorageManager::create_transfer_session_with_reservation`] or dropped.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on validation, manifest size, quota, or disk-space failure.
+    pub fn preflight_and_reserve_offer(
+        &self,
+        transfer_id: TransferId,
+        authenticated_peer_id: DeviceId,
+        files: &[FileMetadata],
+        total_size_bytes: u64,
+        chunk_size_bytes: u32,
+    ) -> Result<PendingQuotaGuard, StorageError> {
+        let now_ms = current_unix_ms();
+        let manifest = TransferManifest::from_offer(
+            transfer_id,
+            authenticated_peer_id,
+            ProtocolVersion::V1_1,
+            files,
+            total_size_bytes,
+            chunk_size_bytes,
+            now_ms,
+        )?;
+        let _encoded = manifest.encode_envelope(self.config.limits.max_manifest_size_bytes)?;
+        let sidecar_bytes: u64 = manifest
+            .files
+            .iter()
+            .map(|f| expected_chunk_index_size_bytes(f.chunk_count))
+            .sum();
 
         let dest = VerifiedDestination::open_or_create(&self.config.dest_root)?;
-        let usage = self.staging_usage(Some(authenticated_peer_id))?;
+        let mut quota_guard = self
+            .quota
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let usage =
+            self.staging_usage_unlocked(&dest, &quota_guard, Some(authenticated_peer_id), None)?;
+        self.check_quotas_and_disk(&dest, &usage, total_size_bytes, sidecar_bytes)?;
+
+        quota_guard
+            .pending
+            .insert(transfer_id, (authenticated_peer_id, total_size_bytes));
+        Ok(PendingQuotaGuard {
+            transfer_id,
+            quota: Arc::clone(&self.quota),
+            armed: true,
+        })
+    }
+
+    fn check_quotas_and_disk(
+        &self,
+        dest: &VerifiedDestination,
+        usage: &StagingUsage,
+        total_size_bytes: u64,
+        sidecar_bytes: u64,
+    ) -> Result<(), StorageError> {
         let new_peer = usage
             .peer_reserved_bytes
             .checked_add(total_size_bytes)
@@ -355,7 +470,10 @@ impl StorageManager {
         }
 
         let available = dest.available_space_bytes()?;
-        let required = total_size_bytes.saturating_add(self.config.disk_space_headroom_bytes);
+        let required = total_size_bytes
+            .saturating_add(sidecar_bytes)
+            .saturating_add(self.config.limits.max_manifest_size_bytes as u64)
+            .saturating_add(self.config.disk_space_headroom_bytes);
         if available < required {
             return Err(StorageError::InsufficientDiskSpace {
                 available_bytes: available,
@@ -379,6 +497,33 @@ impl StorageManager {
         total_size_bytes: u64,
         chunk_size_bytes: u32,
     ) -> Result<TransferStorageSession, StorageError> {
+        self.create_transfer_session_with_reservation(
+            transfer_id,
+            authenticated_peer_id,
+            protocol_version,
+            files,
+            total_size_bytes,
+            chunk_size_bytes,
+            None,
+        )
+    }
+
+    /// Atomically converts an optional [`PendingQuotaGuard`] (or performs a fresh serialized check)
+    /// into a locked, persisted [`TransferStorageSession`] without any quota TOCTOU gap.
+    ///
+    /// # Errors
+    /// Returns [`StorageError`] on validation, quota, disk space, lock, or I/O failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_transfer_session_with_reservation(
+        &self,
+        transfer_id: TransferId,
+        authenticated_peer_id: DeviceId,
+        protocol_version: ProtocolVersion,
+        files: &[FileMetadata],
+        total_size_bytes: u64,
+        chunk_size_bytes: u32,
+        mut reservation: Option<PendingQuotaGuard>,
+    ) -> Result<TransferStorageSession, StorageError> {
         for file in files {
             validate_flat_filename(&file.relative_path)?;
         }
@@ -395,66 +540,25 @@ impl StorageManager {
         )?;
         manifest.expires_at_unix_ms = now_ms.saturating_add(self.config.staging_ttl_ms);
 
-        // Ensure encoded manifest fits comfortably under configured max_manifest_size_bytes
-        // (and reserve worst-case growth for per-chunk hashes).
-        let worst_case_chunks: u64 = manifest.files.iter().map(|f| f.chunk_count).sum();
-        let estimated_full_manifest_bytes = (worst_case_chunks as usize)
-            .saturating_mul(42)
-            .saturating_add(2048);
-        if estimated_full_manifest_bytes > self.config.limits.max_manifest_size_bytes {
-            return Err(StorageError::ManifestTooLarge {
-                actual: estimated_full_manifest_bytes,
-                max: self.config.limits.max_manifest_size_bytes,
-            });
-        }
+        let encoded = manifest.encode_envelope(self.config.limits.max_manifest_size_bytes)?;
+        let sidecar_bytes: u64 = manifest
+            .files
+            .iter()
+            .map(|f| expected_chunk_index_size_bytes(f.chunk_count))
+            .sum();
 
         let dest = VerifiedDestination::open_or_create(&self.config.dest_root)?;
-        let usage = self.staging_usage(Some(authenticated_peer_id))?;
-
-        let new_peer_usage = usage
-            .peer_reserved_bytes
-            .checked_add(total_size_bytes)
-            .ok_or(StorageError::StagingQuotaExceeded {
-                kind: "per-peer",
-                used_bytes: usage.peer_reserved_bytes,
-                requested_bytes: total_size_bytes,
-                limit_bytes: self.config.limits.max_per_peer_staging_bytes,
-            })?;
-        if new_peer_usage > self.config.limits.max_per_peer_staging_bytes {
-            return Err(StorageError::StagingQuotaExceeded {
-                kind: "per-peer",
-                used_bytes: usage.peer_reserved_bytes,
-                requested_bytes: total_size_bytes,
-                limit_bytes: self.config.limits.max_per_peer_staging_bytes,
-            });
-        }
-
-        let new_agg_usage = usage
-            .aggregate_reserved_bytes
-            .checked_add(total_size_bytes)
-            .ok_or(StorageError::StagingQuotaExceeded {
-                kind: "aggregate",
-                used_bytes: usage.aggregate_reserved_bytes,
-                requested_bytes: total_size_bytes,
-                limit_bytes: self.config.limits.max_aggregate_staging_bytes,
-            })?;
-        if new_agg_usage > self.config.limits.max_aggregate_staging_bytes {
-            return Err(StorageError::StagingQuotaExceeded {
-                kind: "aggregate",
-                used_bytes: usage.aggregate_reserved_bytes,
-                requested_bytes: total_size_bytes,
-                limit_bytes: self.config.limits.max_aggregate_staging_bytes,
-            });
-        }
-
-        let available = dest.available_space_bytes()?;
-        let required = total_size_bytes.saturating_add(self.config.disk_space_headroom_bytes);
-        if available < required {
-            return Err(StorageError::InsufficientDiskSpace {
-                available_bytes: available,
-                required_bytes: required,
-            });
-        }
+        let mut quota_guard = self
+            .quota
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let usage = self.staging_usage_unlocked(
+            &dest,
+            &quota_guard,
+            Some(authenticated_peer_id),
+            Some(transfer_id),
+        )?;
+        self.check_quotas_and_disk(&dest, &usage, total_size_bytes, sidecar_bytes)?;
 
         let transfer_dir = dest.open_or_create_transfer_dir(transfer_id)?;
         let lock_file = try_acquire_dir_lock(&transfer_dir, MANIFEST_LOCK_FILENAME, transfer_id)?;
@@ -470,6 +574,11 @@ impl StorageManager {
                     && existing.chunk_size_bytes == chunk_size_bytes
                     && existing.commit_state.is_resumable()
                 {
+                    if let Some(ref mut g) = reservation {
+                        quota_guard.pending.remove(&g.transfer_id);
+                        g.armed = false;
+                    }
+                    drop(quota_guard);
                     let mut session = TransferStorageSession::from_loaded(
                         self.config.clone(),
                         dest,
@@ -483,13 +592,17 @@ impl StorageManager {
             }
         }
 
-        let encoded = manifest.encode_envelope(self.config.limits.max_manifest_size_bytes)?;
         atomic_write_and_replace(
             &transfer_dir,
             MANIFEST_TMP_FILENAME,
             MANIFEST_FILENAME,
             &encoded,
         )?;
+        if let Some(ref mut g) = reservation {
+            quota_guard.pending.remove(&g.transfer_id);
+            g.armed = false;
+        }
+        drop(quota_guard);
 
         TransferStorageSession::from_loaded(
             self.config.clone(),
@@ -589,7 +702,25 @@ impl StorageManager {
             lock_file,
             manifest,
         )?;
-        session.revalidate_staged_data()?;
+        if let Err(err) = session.revalidate_staged_data() {
+            if matches!(err, StorageError::ManifestCorrupt(_)) {
+                warn!(
+                    transfer_id = %transfer_id,
+                    error = %err,
+                    "Quarantining staging directory with corrupt or missing chunk index sidecar"
+                );
+                drop(session);
+                if let Ok(clean_dest) = VerifiedDestination::open_or_create(&self.config.dest_root)
+                {
+                    let _ = clean_dest.remove_transfer_dir(transfer_id);
+                }
+                return Ok(ResumeInspection::Rejected {
+                    reason: format!("staged metadata or sidecar corrupt: {err}"),
+                    was_corrupt: true,
+                });
+            }
+            return Err(err);
+        }
 
         // Check remaining disk space required for missing bytes
         let remaining_bytes = session
@@ -622,9 +753,11 @@ pub struct TransferStorageSession {
     bitmaps: Vec<ChunkBitmap>,
     geometries: Vec<ChunkGeometry>,
     open_staging_files: HashMap<FileId, File>,
+    open_chunk_indices: HashMap<FileId, ChunkHashIndexFile>,
     pending_chunks: Vec<PendingChunk>,
     dirty_files: HashSet<FileId>,
     fault_point: Option<FaultPoint>,
+    fault_file_id: Option<FileId>,
 }
 
 impl TransferStorageSession {
@@ -650,9 +783,11 @@ impl TransferStorageSession {
             bitmaps,
             geometries,
             open_staging_files: HashMap::new(),
+            open_chunk_indices: HashMap::new(),
             pending_chunks: Vec::new(),
             dirty_files: HashSet::new(),
             fault_point: None,
+            fault_file_id: None,
         })
     }
 
@@ -662,9 +797,17 @@ impl TransferStorageSession {
             .ok_or_else(|| StorageError::CommitFailed("transfer staging handle closed".into()))
     }
 
-    /// Arms a deterministic fault-injection boundary for crash-recovery testing.
+    /// Arms a deterministic fault-injection boundary across all files for crash-recovery testing.
     pub fn set_fault_point(&mut self, fault: Option<FaultPoint>) {
         self.fault_point = fault;
+        self.fault_file_id = None;
+    }
+
+    /// Arms a deterministic fault-injection boundary scoped to a specific canonical `FileId`
+    /// (or all files when `file_id` is `None`).
+    pub fn set_fault_point_for_file(&mut self, fault: Option<FaultPoint>, file_id: Option<FileId>) {
+        self.fault_point = fault;
+        self.fault_file_id = file_id;
     }
 
     /// Returns an immutable view of the underlying [`TransferManifest`].
@@ -796,7 +939,11 @@ impl TransferStorageSession {
             });
         }
 
-        self.check_fault(FaultPoint::BeforeChunkWrite, "BeforeChunkWrite")?;
+        self.check_fault(
+            FaultPoint::BeforeChunkWrite,
+            "BeforeChunkWrite",
+            Some(file_id),
+        )?;
 
         let staging_name = entry.staging_filename.clone();
         if !self.open_staging_files.contains_key(&file_id) {
@@ -824,43 +971,83 @@ impl TransferStorageSession {
         }
     }
 
-    /// Synchronizes all dirty staging files, commits pending verified chunks into the manifest
-    /// bitmaps/hashes, and atomically replaces `manifest.cbor`.
+    /// Synchronizes all dirty staging files and chunk hash sidecars, commits pending verified
+    /// chunks into manifest bitmaps, and atomically replaces `manifest.cbor`.
     ///
     /// # Errors
-    /// Returns [`StorageError`] on `sync_all`, manifest persistence, or injected test fault.
+    /// Returns [`StorageError`] on `sync_all`, sidecar write, manifest persistence, or injected fault.
     pub fn commit_checkpoint(
         &mut self,
         report_file_id: FileId,
     ) -> Result<DurableProgressSnapshot, StorageError> {
         if !self.pending_chunks.is_empty() {
-            self.check_fault(FaultPoint::BeforeFileSync, "BeforeFileSync")?;
+            self.check_fault(FaultPoint::BeforeFileSync, "BeforeFileSync", None)?;
 
             let dirty: Vec<FileId> = self.dirty_files.drain().collect();
-            for fid in dirty {
+            for &fid in &dirty {
                 if let Some(file) = self.open_staging_files.get_mut(&fid) {
                     file.sync_all()?;
                 }
             }
 
-            self.check_fault(FaultPoint::BeforeManifestWrite, "BeforeManifestWrite")?;
+            let tid = self.manifest.transfer_id;
+            let offer_digest = self.manifest.canonical_offer_digest;
+            for chunk in &self.pending_chunks {
+                let cidx_num = chunk.file_id.as_u32() as usize;
+                let idx_filename = self.manifest.files[cidx_num].chunk_index_filename.clone();
+                let expected_chunks = self.manifest.files[cidx_num].chunk_count;
+                if !self.open_chunk_indices.contains_key(&chunk.file_id) {
+                    let opened = ChunkHashIndexFile::open_or_create(
+                        self.dir()?,
+                        &idx_filename,
+                        expected_chunks,
+                    )?;
+                    self.open_chunk_indices.insert(chunk.file_id, opened);
+                }
+                if let Some(idx_file) = self.open_chunk_indices.get_mut(&chunk.file_id) {
+                    idx_file.write_entry(
+                        tid,
+                        &offer_digest,
+                        chunk.file_id,
+                        chunk.chunk_index,
+                        &chunk.chunk_blake3,
+                    )?;
+                }
+            }
+            for &fid in &dirty {
+                if let Some(idx_file) = self.open_chunk_indices.get(&fid) {
+                    idx_file.sync_all()?;
+                }
+            }
 
-            let drained = std::mem::take(&mut self.pending_chunks);
-            for chunk in drained {
+            self.check_fault(FaultPoint::BeforeManifestWrite, "BeforeManifestWrite", None)?;
+
+            let mut touched = HashMap::<usize, (ChunkBitmap, FileCommitStatus)>::new();
+            for chunk in &self.pending_chunks {
                 let idx = chunk.file_id.as_u32() as usize;
+                touched.entry(idx).or_insert_with(|| {
+                    (self.bitmaps[idx].clone(), self.manifest.files[idx].status)
+                });
                 let _ = self.bitmaps[idx].mark_verified(chunk.chunk_index)?;
                 let entry = &mut self.manifest.files[idx];
-                entry
-                    .verified_chunk_hashes
-                    .insert(chunk.chunk_index, chunk.chunk_blake3);
                 entry.verified_bitmap = self.bitmaps[idx].as_bytes().to_vec();
                 if entry.status == FileCommitStatus::Pending {
                     entry.status = FileCommitStatus::Partial;
                 }
             }
 
+            let prev_updated = self.manifest.last_updated_unix_ms;
             self.manifest.last_updated_unix_ms = current_unix_ms();
-            self.persist_manifest()?;
+            if let Err(err) = self.persist_manifest() {
+                for (idx, (prev_bm, prev_status)) in touched {
+                    self.manifest.files[idx].verified_bitmap = prev_bm.as_bytes().to_vec();
+                    self.manifest.files[idx].status = prev_status;
+                    self.bitmaps[idx] = prev_bm;
+                }
+                self.manifest.last_updated_unix_ms = prev_updated;
+                return Err(err);
+            }
+            self.pending_chunks.clear();
         }
 
         let r_idx = report_file_id.as_u32() as usize;
@@ -876,12 +1063,14 @@ impl TransferStorageSession {
         } else {
             (0, 0)
         };
+        let total_verified_chunks: u64 = self.bitmaps.iter().map(ChunkBitmap::verified_count).sum();
         let total_verified_bytes = self.total_verified_bytes()?;
 
         Ok(DurableProgressSnapshot {
             file_id: report_file_id,
             file_verified_chunks,
             file_verified_bytes,
+            total_verified_chunks,
             total_verified_bytes,
         })
     }
@@ -893,7 +1082,7 @@ impl TransferStorageSession {
     }
 
     /// Verifies all chunks of `file_id` are complete, recomputes the whole-file BLAKE3 digest in `O(1)`
-    /// memory against `TransferOffer`, syncs and closes the staging file, and atomically publishes it
+    /// memory against `TransferOffer`, syncs and closes staging handles, and atomically publishes it
     /// to a non-colliding path inside `dest_root`.
     ///
     /// # Errors
@@ -912,16 +1101,32 @@ impl TransferStorageSession {
 
         let _ = self.commit_checkpoint(file_id)?;
 
+        let expected_size = self.manifest.files[idx].size_bytes;
+        let expected_digest = self.manifest.files[idx].expected_whole_blake3;
+
         if self.manifest.files[idx].status == FileCommitStatus::Finalized {
-            if let Some(existing_name) = &self.manifest.files[idx].finalized_filename {
-                return Ok(FinalizedFileInfo {
-                    file_id,
-                    finalized_filename: existing_name.clone(),
-                    final_path: self.dest.root_path().join(existing_name),
-                    size_bytes: self.manifest.files[idx].size_bytes,
-                    blake3_hash: self.manifest.files[idx].expected_whole_blake3,
-                });
-            }
+            let existing_name = self.manifest.files[idx]
+                .finalized_filename
+                .clone()
+                .ok_or_else(|| {
+                    StorageError::CommitFailed(format!(
+                        "finalized file {file_id} missing destination filename in manifest"
+                    ))
+                })?;
+            verify_destination_file(
+                self.dest.dest_dir(),
+                &existing_name,
+                expected_size,
+                expected_digest,
+                file_id,
+            )?;
+            return Ok(FinalizedFileInfo {
+                file_id,
+                finalized_filename: existing_name.clone(),
+                final_path: self.dest.root_path().join(&existing_name),
+                size_bytes: expected_size,
+                blake3_hash: expected_digest,
+            });
         }
 
         let expected_chunks = self.geometries[idx].chunk_count();
@@ -934,12 +1139,14 @@ impl TransferStorageSession {
             });
         }
 
-        self.check_fault(FaultPoint::BeforeWholeFileVerify, "BeforeWholeFileVerify")?;
+        self.check_fault(
+            FaultPoint::BeforeWholeFileVerify,
+            "BeforeWholeFileVerify",
+            Some(file_id),
+        )?;
 
         let staging_name = self.manifest.files[idx].staging_filename.clone();
         let desired_name = self.manifest.files[idx].sanitized_filename.clone();
-        let expected_size = self.manifest.files[idx].size_bytes;
-        let expected_digest = self.manifest.files[idx].expected_whole_blake3;
 
         // Open staging file if 0-byte or not currently open, sync, then compute O(1) RAM whole-file BLAKE3.
         let mut file = match self.open_staging_files.remove(&file_id) {
@@ -969,6 +1176,7 @@ impl TransferStorageSession {
             hasher.update(&buf[..n]);
         }
         drop(file);
+        self.open_chunk_indices.remove(&file_id);
 
         if bytes_read != expected_size || *hasher.finalize().as_bytes() != expected_digest {
             return Err(StorageError::WholeFileDigestMismatch {
@@ -977,10 +1185,20 @@ impl TransferStorageSession {
             });
         }
 
-        self.manifest.files[idx].status = FileCommitStatus::Verifying;
-        self.persist_manifest()?;
+        self.check_fault(
+            FaultPoint::BeforeFileFinalize,
+            "BeforeFileFinalize",
+            Some(file_id),
+        )?;
 
-        self.check_fault(FaultPoint::BeforeFileFinalize, "BeforeFileFinalize")?;
+        // Persist pre-commit intent before moving/linking staging file so recovery after a crash
+        // between filesystem finalization and Finalized manifest persistence recognizes the file
+        // without duplicating it as `<name> (1)`.
+        let intended_candidate =
+            find_first_available_candidate(self.dest.dest_dir(), &desired_name)?;
+        self.manifest.files[idx].status = FileCommitStatus::Verifying;
+        self.manifest.files[idx].finalized_filename = Some(intended_candidate);
+        self.persist_manifest()?;
 
         let transfer_dir = self.dir()?;
         let finalized_name = finalize_non_colliding(
@@ -993,6 +1211,7 @@ impl TransferStorageSession {
         self.check_fault(
             FaultPoint::AfterFileFinalizeBeforeManifestUpdate,
             "AfterFileFinalizeBeforeManifestUpdate",
+            Some(file_id),
         )?;
 
         self.manifest.files[idx].status = FileCommitStatus::Finalized;
@@ -1016,18 +1235,35 @@ impl TransferStorageSession {
     /// Returns [`StorageError`] if any file is incomplete, fails whole-file digest, or fails finalization.
     pub fn finalize_transfer(mut self) -> Result<Vec<FinalizedFileInfo>, StorageError> {
         self.commit_checkpoint(FileId::new(0))?;
-        self.manifest.commit_state = CommitState::Verifying;
-        self.persist_manifest()?;
+        if self.manifest.commit_state != CommitState::Committing {
+            self.manifest.commit_state = CommitState::Verifying;
+            self.persist_manifest()?;
+            self.check_fault(
+                FaultPoint::AfterEnteringVerifying,
+                "AfterEnteringVerifying",
+                None,
+            )?;
+
+            self.manifest.commit_state = CommitState::Committing;
+            self.persist_manifest()?;
+            self.check_fault(
+                FaultPoint::AfterEnteringCommitting,
+                "AfterEnteringCommitting",
+                None,
+            )?;
+        }
 
         let file_ids: Vec<FileId> = self.manifest.files.iter().map(|f| f.file_id).collect();
         let mut finalized = Vec::with_capacity(file_ids.len());
-
-        self.manifest.commit_state = CommitState::Committing;
-        self.persist_manifest()?;
-
         for fid in file_ids {
             finalized.push(self.verify_and_finalize_file(fid)?);
         }
+
+        self.check_fault(
+            FaultPoint::BeforeFinalCommitUpdate,
+            "BeforeFinalCommitUpdate",
+            None,
+        )?;
 
         self.manifest.commit_state = CommitState::Committed;
         self.manifest.last_updated_unix_ms = current_unix_ms();
@@ -1035,6 +1271,7 @@ impl TransferStorageSession {
 
         let tid = self.manifest.transfer_id;
         self.open_staging_files.clear();
+        self.open_chunk_indices.clear();
         self.lock_file = None;
         // Drop Windows directory handle (opened without FILE_SHARE_DELETE) before deleting dir.
         self.transfer_dir = None;
@@ -1056,6 +1293,7 @@ impl TransferStorageSession {
         self.manifest.last_updated_unix_ms = current_unix_ms();
         self.persist_manifest()?;
         self.open_staging_files.clear();
+        self.open_chunk_indices.clear();
         self.lock_file = None;
         self.transfer_dir = None;
         Ok(self.manifest.clone())
@@ -1070,6 +1308,7 @@ impl TransferStorageSession {
         self.discard_uncommitted();
         let tid = self.manifest.transfer_id;
         self.open_staging_files.clear();
+        self.open_chunk_indices.clear();
         self.lock_file = None;
         self.transfer_dir = None;
         self.dest.remove_transfer_dir(tid)?;
@@ -1077,42 +1316,102 @@ impl TransferStorageSession {
     }
 
     /// Re-verifies every chunk claimed in `verified_bitmap` against actual bytes in staging
-    /// files + `verified_chunk_hashes`, clearing any corrupted, missing, or truncated chunks.
+    /// files + positional `file_NNNN.chunks.idx` sidecars, and promotes/verifies any file
+    /// finalized right before a crash without duplicating destination files.
     fn revalidate_staged_data(&mut self) -> Result<(), StorageError> {
         let max_chunk_len = self.manifest.chunk_size_bytes as usize;
         let mut reusable_buf = vec![0u8; max_chunk_len];
         let mut changed = false;
+        let tid = self.manifest.transfer_id;
+        let offer_digest = self.manifest.canonical_offer_digest;
 
         for idx in 0..self.manifest.files.len() {
-            let entry = &self.manifest.files[idx];
-            if entry.status == FileCommitStatus::Finalized {
-                // Confirm the finalized file still exists cleanly at destination if claimed finalized.
-                if let Some(final_name) = &entry.finalized_filename {
-                    if self.dest.dest_dir().exists(final_name) {
-                        continue;
+            let file_id = self.manifest.files[idx].file_id;
+            let expected_size = self.manifest.files[idx].size_bytes;
+            let expected_digest = self.manifest.files[idx].expected_whole_blake3;
+            let chunk_count = self.manifest.files[idx].chunk_count;
+            let status = self.manifest.files[idx].status;
+            let staging_name = self.manifest.files[idx].staging_filename.clone();
+            let idx_name = self.manifest.files[idx].chunk_index_filename.clone();
+            let recorded_final = self.manifest.files[idx].finalized_filename.clone();
+
+            if status == FileCommitStatus::Finalized {
+                let valid = recorded_final.as_deref().is_some_and(|name| {
+                    verify_destination_file(
+                        self.dest.dest_dir(),
+                        name,
+                        expected_size,
+                        expected_digest,
+                        file_id,
+                    )
+                    .is_ok()
+                });
+                if valid {
+                    self.bitmaps[idx] = ChunkBitmap::new_full(chunk_count)?;
+                    if self.manifest.files[idx].verified_bitmap != self.bitmaps[idx].as_bytes() {
+                        self.manifest.files[idx].verified_bitmap =
+                            self.bitmaps[idx].as_bytes().to_vec();
+                        changed = true;
                     }
+                    continue;
                 }
-                // Missing finalized file -> clear finalized status cleanly
-                self.bitmaps[idx] = ChunkBitmap::new_empty(entry.chunk_count)?;
+                self.bitmaps[idx] = ChunkBitmap::new_empty(chunk_count)?;
                 changed = true;
                 let entry_mut = &mut self.manifest.files[idx];
                 entry_mut.finalized_filename = None;
-                entry_mut.verified_chunk_hashes.clear();
                 entry_mut.verified_bitmap = self.bitmaps[idx].as_bytes().to_vec();
                 entry_mut.status = FileCommitStatus::Pending;
                 continue;
             }
 
-            let staging_name = entry.staging_filename.clone();
-            if !self.dir()?.exists(&staging_name) {
+            let staging_exists = self.dir()?.exists(&staging_name);
+            if status == FileCommitStatus::Verifying {
+                if let Some(candidate) = recorded_final.as_deref() {
+                    if verify_destination_file(
+                        self.dest.dest_dir(),
+                        candidate,
+                        expected_size,
+                        expected_digest,
+                        file_id,
+                    )
+                    .is_ok()
+                    {
+                        if staging_exists {
+                            verify_child_not_reparse_or_symlink(self.dir()?, &staging_name)?;
+                            let _ = self.dir()?.remove_file(&staging_name);
+                        }
+                        self.bitmaps[idx] = ChunkBitmap::new_full(chunk_count)?;
+                        let entry_mut = &mut self.manifest.files[idx];
+                        entry_mut.verified_bitmap = self.bitmaps[idx].as_bytes().to_vec();
+                        entry_mut.status = FileCommitStatus::Finalized;
+                        changed = true;
+                        continue;
+                    }
+                }
+                // Candidate did not commit cleanly; clear stale intent and inspect staging below.
+                if recorded_final.is_some() {
+                    self.manifest.files[idx].finalized_filename = None;
+                    changed = true;
+                }
+            }
+
+            if expected_size == 0 {
+                // Empty 0-byte files have 0 chunks and no staging payload needed before finalize.
+                continue;
+            }
+
+            if !staging_exists {
                 if self.bitmaps[idx].verified_count() > 0 {
-                    self.bitmaps[idx] = ChunkBitmap::new_empty(entry.chunk_count)?;
+                    self.bitmaps[idx] = ChunkBitmap::new_empty(chunk_count)?;
                     let entry_mut = &mut self.manifest.files[idx];
-                    entry_mut.verified_chunk_hashes.clear();
                     entry_mut.verified_bitmap = self.bitmaps[idx].as_bytes().to_vec();
                     entry_mut.status = FileCommitStatus::Pending;
                     changed = true;
                 }
+                continue;
+            }
+
+            if self.bitmaps[idx].verified_count() == 0 {
                 continue;
             }
 
@@ -1121,21 +1420,19 @@ impl TransferStorageSession {
             let file_len = file.metadata()?.len();
             let geom = self.geometries[idx];
 
+            let mut idx_file =
+                ChunkHashIndexFile::open_existing_verified(self.dir()?, &idx_name, chunk_count)?;
+
             let mut to_clear = Vec::new();
             for chunk_idx in 0..geom.chunk_count() {
                 if !self.bitmaps[idx].get(chunk_idx)? {
                     continue;
                 }
+                let expected_hash =
+                    idx_file.read_verified_hash(tid, &offer_digest, file_id, chunk_idx)?;
                 let offset = geom.chunk_offset(chunk_idx)?;
                 let expected_len = geom.expected_chunk_len(chunk_idx)?;
                 let end = offset.saturating_add(u64::from(expected_len));
-                let Some(&expected_hash) = self.manifest.files[idx]
-                    .verified_chunk_hashes
-                    .get(&chunk_idx)
-                else {
-                    to_clear.push(chunk_idx);
-                    continue;
-                };
                 if end > file_len {
                     to_clear.push(chunk_idx);
                     continue;
@@ -1152,10 +1449,9 @@ impl TransferStorageSession {
             if !to_clear.is_empty() {
                 for bad_idx in to_clear {
                     self.bitmaps[idx].clear(bad_idx)?;
-                    self.manifest.files[idx]
-                        .verified_chunk_hashes
-                        .remove(&bad_idx);
+                    idx_file.clear_entry(bad_idx)?;
                 }
+                idx_file.sync_all()?;
                 let bm_bytes = self.bitmaps[idx].as_bytes().to_vec();
                 let verified_count = self.bitmaps[idx].verified_count();
                 let entry_mut = &mut self.manifest.files[idx];
@@ -1167,7 +1463,7 @@ impl TransferStorageSession {
                 };
                 changed = true;
             } else {
-                debug!(file_id = %entry.file_id, verified = self.bitmaps[idx].verified_count(), "Revalidated staged chunks cleanly");
+                debug!(file_id = %file_id, verified = self.bitmaps[idx].verified_count(), "Revalidated staged chunks cleanly");
             }
         }
 
@@ -1205,13 +1501,62 @@ impl TransferStorageSession {
         )
     }
 
-    fn check_fault(&self, target: FaultPoint, label: &'static str) -> Result<(), StorageError> {
-        if self.fault_point == Some(target) {
+    fn check_fault(
+        &self,
+        target: FaultPoint,
+        label: &'static str,
+        file_id: Option<FileId>,
+    ) -> Result<(), StorageError> {
+        if self.fault_point == Some(target)
+            && (self.fault_file_id.is_none() || self.fault_file_id == file_id)
+        {
             Err(StorageError::InjectedFault(label))
         } else {
             Ok(())
         }
     }
+}
+
+fn verify_destination_file(
+    dest_dir: &Dir,
+    filename: &str,
+    expected_size: u64,
+    expected_digest: [u8; 32],
+    file_id: FileId,
+) -> Result<(), StorageError> {
+    if !dest_dir.exists(filename) {
+        return Err(StorageError::WholeFileDigestMismatch {
+            file_id,
+            filename: filename.to_string(),
+        });
+    }
+    verify_child_not_reparse_or_symlink(dest_dir, filename)?;
+    let mut file = dest_dir.open(filename)?.into_std();
+    let actual_len = file.metadata()?.len();
+    if actual_len != expected_size {
+        return Err(StorageError::WholeFileDigestMismatch {
+            file_id,
+            filename: filename.to_string(),
+        });
+    }
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; VERIFY_STREAM_BUFFER_BYTES];
+    let mut bytes_read: u64 = 0;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        bytes_read = bytes_read.saturating_add(n as u64);
+        hasher.update(&buf[..n]);
+    }
+    if bytes_read != expected_size || *hasher.finalize().as_bytes() != expected_digest {
+        return Err(StorageError::WholeFileDigestMismatch {
+            file_id,
+            filename: filename.to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn load_manifest_bounded(dir: &Dir, max_bytes: usize) -> Result<TransferManifest, StorageError> {

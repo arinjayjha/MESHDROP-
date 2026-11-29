@@ -20,7 +20,9 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
-use crate::session::{AdmissionController, SessionGuard, SessionLimits, ShutdownSignal};
+use crate::session::{
+    AdmissionController, ChunkBufferBudget, SessionGuard, SessionLimits, ShutdownSignal,
+};
 use crate::tls::{build_client_config, build_server_config};
 use crate::transfer::{
     client_control_handshake, execute_sender_resume, execute_sender_transfer,
@@ -176,11 +178,12 @@ impl MeshDropServer {
     }
 
     /// Binds a QUIC server endpoint with explicit [`SessionLimits`], [`ProtocolVersion`],
-    /// and [`PeerCapabilities`].
+    /// [`PeerCapabilities`], and a shared [`ChunkBufferBudget`].
     ///
     /// # Errors
     /// Returns [`TransportError`] if TLS setup, capabilities, or UDP bind fails.
-    pub fn bind_with_config(
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_with_limits_and_budget(
         bind_addr: SocketAddr,
         identity: &CertificateBundle,
         local_device: DeviceInfo,
@@ -188,6 +191,7 @@ impl MeshDropServer {
         limits: SessionLimits,
         local_version: ProtocolVersion,
         local_capabilities: PeerCapabilities,
+        buffer_budget: Arc<ChunkBufferBudget>,
     ) -> Result<Self, TransportError> {
         local_capabilities.validate()?;
         let server_config = build_server_config(identity, allowed_peer_fingerprint)?;
@@ -205,8 +209,35 @@ impl MeshDropServer {
             local_capabilities,
             local_version,
             codec: FrameCodec::default(),
-            admission: AdmissionController::new(limits),
+            admission: AdmissionController::with_buffer_budget(limits, buffer_budget),
         })
+    }
+
+    /// Binds a QUIC server endpoint with explicit [`SessionLimits`], [`ProtocolVersion`],
+    /// and [`PeerCapabilities`].
+    ///
+    /// # Errors
+    /// Returns [`TransportError`] if TLS setup, capabilities, or UDP bind fails.
+    pub fn bind_with_config(
+        bind_addr: SocketAddr,
+        identity: &CertificateBundle,
+        local_device: DeviceInfo,
+        allowed_peer_fingerprint: Option<DeviceId>,
+        limits: SessionLimits,
+        local_version: ProtocolVersion,
+        local_capabilities: PeerCapabilities,
+    ) -> Result<Self, TransportError> {
+        let budget = Arc::new(ChunkBufferBudget::new(limits.max_buffered_chunk_memory));
+        Self::bind_with_limits_and_budget(
+            bind_addr,
+            identity,
+            local_device,
+            allowed_peer_fingerprint,
+            limits,
+            local_version,
+            local_capabilities,
+            budget,
+        )
     }
 
     /// Returns the local socket address the endpoint is bound to.
@@ -290,6 +321,7 @@ impl MeshDropServer {
                 local_capabilities: self.local_capabilities.clone(),
                 codec: self.codec,
                 connect_duration: elapsed,
+                buffer_budget: Arc::clone(self.admission.buffer_budget()),
             },
             admission: self.admission.clone(),
             local_version: self.local_version,
@@ -395,6 +427,7 @@ impl MeshDropServer {
                                 local_capabilities,
                                 codec,
                                 connect_duration,
+                                buffer_budget: Arc::clone(admission.buffer_budget()),
                             },
                             admission,
                             local_version,
@@ -527,6 +560,7 @@ impl MeshDropServer {
                                 local_capabilities,
                                 codec,
                                 connect_duration,
+                                buffer_budget: Arc::clone(admission.buffer_budget()),
                             },
                             admission,
                             local_version,
@@ -676,6 +710,28 @@ impl ManagedPeerSession {
         F: FnOnce(DeviceInfo, TransferOffer) -> Fut,
         Fut: Future<Output = Result<(), Option<String>>>,
     {
+        self.handle_transfer_with_control(storage, shutdown_rx, approve, None, progress_tx)
+            .await
+    }
+
+    /// Executes a full Phase 2 multi-file transfer or resume reception backed by `storage`,
+    /// accepting an optional local [`TransferControlHandle`] receiver for pause/cancel control.
+    ///
+    /// # Errors
+    /// Returns [`TransportError`] on timeout, storage/quota/digest rejection, pause, cancellation,
+    /// or connection drop.
+    pub async fn handle_transfer_with_control<F, Fut>(
+        &self,
+        storage: &Arc<StorageManager>,
+        shutdown_rx: watch::Receiver<bool>,
+        approve: F,
+        control_rx: Option<mpsc::Receiver<LocalControlCommand>>,
+        progress_tx: Option<mpsc::Sender<TransferProgressEvent>>,
+    ) -> Result<ReceiverTransferOutcome, TransportError>
+    where
+        F: FnOnce(DeviceInfo, TransferOffer) -> Fut,
+        Fut: Future<Output = Result<(), Option<String>>>,
+    {
         handle_receiver_transfer(
             &self.inner.connection,
             &self.inner.codec,
@@ -688,6 +744,7 @@ impl ManagedPeerSession {
             storage,
             shutdown_rx,
             approve,
+            control_rx,
             progress_tx,
         )
         .await
@@ -706,6 +763,7 @@ pub struct MeshDropClient {
     local_device: DeviceInfo,
     local_capabilities: PeerCapabilities,
     codec: FrameCodec,
+    buffer_budget: Arc<ChunkBufferBudget>,
 }
 
 impl MeshDropClient {
@@ -743,6 +801,34 @@ impl MeshDropClient {
         )
     }
 
+    /// Creates a Phase 2 QUIC client endpoint sharing an explicit [`ChunkBufferBudget`].
+    ///
+    /// # Errors
+    /// Returns [`TransportError`] if capabilities are invalid or UDP bind fails.
+    pub fn bind_phase2_with_budget(
+        bind_addr: SocketAddr,
+        identity: CertificateBundle,
+        local_device: DeviceInfo,
+        buffer_budget: Arc<ChunkBufferBudget>,
+    ) -> Result<Self, TransportError> {
+        let local_capabilities = PeerCapabilities::phase2_default();
+        local_capabilities.validate()?;
+        let endpoint = quinn::Endpoint::client(bind_addr)?;
+        debug!(
+            addr = %endpoint.local_addr()?,
+            device_id = %identity.device_id.short_hex(),
+            "QUIC sender endpoint bound"
+        );
+        Ok(Self {
+            endpoint,
+            identity,
+            local_device,
+            local_capabilities,
+            codec: FrameCodec::default(),
+            buffer_budget,
+        })
+    }
+
     /// Creates a QUIC client endpoint with explicit [`PeerCapabilities`].
     ///
     /// # Errors
@@ -766,7 +852,16 @@ impl MeshDropClient {
             local_device,
             local_capabilities,
             codec: FrameCodec::default(),
+            buffer_budget: Arc::new(ChunkBufferBudget::new(
+                meshdrop_core::MAX_BUFFERED_CHUNK_MEMORY,
+            )),
         })
+    }
+
+    /// Returns the shared [`ChunkBufferBudget`] backing chunk allocations on this client.
+    #[must_use]
+    pub const fn buffer_budget(&self) -> &Arc<ChunkBufferBudget> {
+        &self.buffer_budget
     }
 
     /// Connects to `remote_addr`, enforcing TLS 1.3 and pinning the server certificate
@@ -822,6 +917,7 @@ impl MeshDropClient {
             local_capabilities: self.local_capabilities.clone(),
             codec: self.codec,
             connect_duration,
+            buffer_budget: Arc::clone(&self.buffer_budget),
         })
     }
 
@@ -840,6 +936,7 @@ pub struct PeerConnection {
     local_capabilities: PeerCapabilities,
     codec: FrameCodec,
     connect_duration: Duration,
+    buffer_budget: Arc<ChunkBufferBudget>,
 }
 
 impl PeerConnection {
@@ -894,6 +991,10 @@ impl PeerConnection {
         control_rx: Option<mpsc::Receiver<LocalControlCommand>>,
         progress_tx: Option<mpsc::Sender<TransferProgressEvent>>,
     ) -> Result<SenderTransferOutcome, TransportError> {
+        let mut eff_cfg = config;
+        if eff_cfg.buffer_budget.is_none() {
+            eff_cfg.buffer_budget = Some(Arc::clone(&self.buffer_budget));
+        }
         execute_sender_transfer(
             &self.connection,
             &self.codec,
@@ -902,7 +1003,7 @@ impl PeerConnection {
             self.peer_device_id,
             file_paths,
             note,
-            config,
+            eff_cfg,
             control_rx,
             progress_tx,
         )
@@ -922,6 +1023,10 @@ impl PeerConnection {
         control_rx: Option<mpsc::Receiver<LocalControlCommand>>,
         progress_tx: Option<mpsc::Sender<TransferProgressEvent>>,
     ) -> Result<SenderTransferOutcome, TransportError> {
+        let mut eff_cfg = config;
+        if eff_cfg.buffer_budget.is_none() {
+            eff_cfg.buffer_budget = Some(Arc::clone(&self.buffer_budget));
+        }
         execute_sender_resume(
             &self.connection,
             &self.codec,
@@ -929,7 +1034,7 @@ impl PeerConnection {
             &self.local_capabilities,
             self.peer_device_id,
             transfer_id,
-            config,
+            eff_cfg,
             control_rx,
             progress_tx,
         )

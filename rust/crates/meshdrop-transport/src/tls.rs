@@ -286,5 +286,14 @@ fn default_transport_config() -> Result<Arc<quinn::TransportConfig>, TransportEr
         .map_err(|e| TransportError::QuicConfig(e.to_string()))?;
     transport.max_idle_timeout(Some(idle));
     transport.keep_alive_interval(Some(DEFAULT_KEEP_ALIVE_INTERVAL));
+    // Align QUIC stream and connection receive/send windows with MAX_BUFFERED_CHUNK_MEMORY (32 MiB)
+    // and MAX_SUPPORTED_CHUNK_SIZE_BYTES (4 MiB) so Quinn transport buffers remain tightly bounded.
+    let stream_rx = quinn::VarInt::from_u32(4 * 1024 * 1024);
+    let conn_rx = quinn::VarInt::from_u32(16 * 1024 * 1024);
+    transport.stream_receive_window(stream_rx);
+    transport.receive_window(conn_rx);
+    transport.send_window(16 * 1024 * 1024);
+    transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(8));
+    transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(4));
     Ok(Arc::new(transport))
 }

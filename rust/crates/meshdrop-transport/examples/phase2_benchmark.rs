@@ -23,6 +23,7 @@ use tokio::sync::mpsc;
 
 const MIB: usize = 1024 * 1024;
 const KIB: u32 = 1024;
+const BENCH_SAMPLES: usize = 10;
 
 struct TempBenchDir {
     path: PathBuf,
@@ -188,6 +189,7 @@ async fn run_single_transfer(
         max_concurrent_streams: max_streams,
         limits: SessionLimits::default(),
         sender_state_dir: Some(state_dir.path().to_path_buf()),
+        buffer_budget: None,
     };
 
     let started = Instant::now();
@@ -206,7 +208,7 @@ async fn run_single_transfer(
     Ok(elapsed)
 }
 
-async fn bench_resume_latency(src_path: &Path) -> Result<(), Box<dyn Error>> {
+async fn bench_resume_once(src_path: &Path) -> Result<(f64, Duration, u64), Box<dyn Error>> {
     let (_, _, recv_id) = generate_self_signed_pem("bench-rx-res")?;
     let (_, _, send_id) = generate_self_signed_pem("bench-tx-res")?;
     let dst_dir = TempBenchDir::new("rx-resume")?;
@@ -246,6 +248,7 @@ async fn bench_resume_latency(src_path: &Path) -> Result<(), Box<dyn Error>> {
         max_concurrent_streams: 4,
         limits: SessionLimits::default(),
         sender_state_dir: Some(state_dir.path().to_path_buf()),
+        buffer_budget: None,
     };
 
     let conn1 = client
@@ -290,16 +293,37 @@ async fn bench_resume_latency(src_path: &Path) -> Result<(), Box<dyn Error>> {
         } => acknowledged_bytes,
         _ => 0,
     };
+    let rem_bytes = r_out.progress.total_bytes.saturating_sub(acked);
     conn2.close(b"done");
     client.shutdown().await;
     let _ = srv_task.await?;
+    Ok((pause_ms, res_elapsed, rem_bytes))
+}
 
-    let rem_mb = (r_out.progress.total_bytes.saturating_sub(acked)) as f64 / (1024.0 * 1024.0);
+async fn bench_resume_latency(src_path: &Path, iters: usize) -> Result<(), Box<dyn Error>> {
+    let mut pause_samples = Vec::with_capacity(iters);
+    let mut resume_samples_ms = Vec::with_capacity(iters);
+    let mut throughputs = Vec::with_capacity(iters);
+
+    for _ in 0..iters {
+        let (pause_ms, res_elapsed, rem_bytes) = bench_resume_once(src_path).await?;
+        let res_ms = res_elapsed.as_secs_f64() * 1000.0;
+        let mbps = (rem_bytes as f64 / (1024.0 * 1024.0)) / res_elapsed.as_secs_f64();
+        pause_samples.push(pause_ms);
+        resume_samples_ms.push(res_ms);
+        throughputs.push(mbps);
+    }
+
+    pause_samples.sort_by(f64::total_cmp);
+    resume_samples_ms.sort_by(f64::total_cmp);
+    throughputs.sort_by(f64::total_cmp);
     println!(
-        "resume(100 MB @ 256 KiB): acked={:.1} MB, pause_flush={pause_ms:.2} ms, resume_total={:.2} ms ({:.2} MB/s on remaining {rem_mb:.1} MB)",
-        acked as f64 / (1024.0 * 1024.0),
-        res_elapsed.as_secs_f64() * 1000.0,
-        rem_mb / res_elapsed.as_secs_f64()
+        "resume(100 MB @ 256 KiB) n={iters}: pause_flush median={:.2} ms p95={:.2} ms | resume_total median={:.2} ms p95={:.2} ms | median_rem_throughput={:.2} MB/s",
+        percentile(&pause_samples, 0.50),
+        percentile(&pause_samples, 0.95),
+        percentile(&resume_samples_ms, 0.50),
+        percentile(&resume_samples_ms, 0.95),
+        percentile(&throughputs, 0.50),
     );
     Ok(())
 }
@@ -331,20 +355,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     if mode == "all" || mode == "matrix" {
-        println!("\n=== Phase 2 QUIC + Storage Transfer Matrix (Loopback) ===");
-        let chunk_kibs = [64u32, 256u32, 1024u32, 4096u32];
-        let payloads: &[(usize, usize)] = &[(10, 5), (100, 3), (1024, 3)];
+        println!("\n=== Phase 2 QUIC + Storage Transfer Matrix (Loopback, n={BENCH_SAMPLES}) ===");
+        let small_chunks = &[64u32, 256u32, 1024u32, 4096u32];
+        let large_chunks = &[256u32, 1024u32];
+        let specs: &[(usize, &[u32])] = &[
+            (10, small_chunks),
+            (100, small_chunks),
+            (1024, large_chunks),
+        ];
 
-        for &(size_mb, iters) in payloads {
+        for &(size_mb, chunks) in specs {
             let p = src_dir.path().join(format!("payload_{size_mb}mb.bin"));
             write_pattern_file(&p, size_mb * MIB)?;
-            for &chunk_kib in &chunk_kibs {
+            for &chunk_kib in chunks {
                 if size_mb >= 100 {
                     let _ =
                         run_single_transfer(std::slice::from_ref(&p), chunk_kib * KIB, 4).await?;
                 }
-                let mut times = Vec::with_capacity(iters);
-                for _ in 0..iters {
+                let mut times = Vec::with_capacity(BENCH_SAMPLES);
+                for _ in 0..BENCH_SAMPLES {
                     let d =
                         run_single_transfer(std::slice::from_ref(&p), chunk_kib * KIB, 4).await?;
                     times.push(d.as_secs_f64() * 1000.0);
@@ -360,7 +389,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     if mode == "all" || mode == "concurrent" {
-        println!("\n=== Concurrent Multi-File Stream Scaling (8 x 16 MB = 128 MB @ 256 KiB) ===");
+        println!("\n=== Concurrent Multi-File Stream Scaling (8 x 16 MB = 128 MB @ 256 KiB, n={BENCH_SAMPLES}) ===");
         let mut multi_paths = Vec::with_capacity(8);
         for idx in 0..8 {
             let p = src_dir.path().join(format!("bundle_{idx}.bin"));
@@ -368,8 +397,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
             multi_paths.push(p);
         }
         for streams in [1usize, 2usize, 4usize] {
-            let mut times = Vec::with_capacity(3);
-            for _ in 0..3 {
+            let _ = run_single_transfer(&multi_paths, 256 * KIB, streams).await?;
+            let mut times = Vec::with_capacity(BENCH_SAMPLES);
+            for _ in 0..BENCH_SAMPLES {
                 let d = run_single_transfer(&multi_paths, 256 * KIB, streams).await?;
                 times.push(d.as_secs_f64() * 1000.0);
             }
@@ -385,10 +415,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
 
     if mode == "all" || mode == "resume" {
-        println!("\n=== Interruption & Resume Recovery Latency ===");
+        println!("\n=== Interruption & Resume Recovery Latency (n={BENCH_SAMPLES}) ===");
         let p100 = src_dir.path().join("resume_100mb.bin");
         write_pattern_file(&p100, 100 * MIB)?;
-        bench_resume_latency(&p100).await?;
+        bench_resume_latency(&p100, BENCH_SAMPLES).await?;
     }
 
     Ok(())

@@ -1,12 +1,12 @@
 //! Durable sender-side transfer manifests and source-file integrity snapshots
 //! enabling process-restart resume verification in `meshdrop-transport` and `meshdrop-cli`.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cap_std::ambient_authority;
 use cap_std::fs::Dir;
 use meshdrop_core::{
     canonical_file_entries, canonical_offer_digest, validate_chunk_size, validate_flat_filename,
@@ -14,7 +14,9 @@ use meshdrop_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::fs_safety::atomic_write_and_replace;
+use crate::fs_safety::{
+    atomic_write_and_replace, open_or_create_verified_root_dir, verify_child_not_reparse_or_symlink,
+};
 use crate::StorageError;
 
 /// Fixed 64 KiB read buffer so whole-file BLAKE3 computation uses O(1) memory.
@@ -220,31 +222,23 @@ pub fn verify_sender_sources_unchanged(
     Ok(())
 }
 
-/// Durable directory-backed store for sender-side resume state records.
+/// Durable handle-pinned store for sender-side resume state records.
 #[derive(Debug, Clone)]
 pub struct SenderStateStore {
-    state_dir_path: PathBuf,
+    state_dir: Arc<Dir>,
 }
 
 impl SenderStateStore {
-    /// Opens or creates `state_dir` for storing sender-side transfer records.
+    /// Opens or creates `state_dir` without following symlinks or NTFS reparse points/junctions
+    /// and retains a pinned capability directory handle across all subsequent operations.
     ///
     /// # Errors
-    /// Returns [`StorageError`] if `state_dir` is unsafe or uncreatable.
+    /// Returns [`StorageError`] if `state_dir` is a symlink/reparse point or uncreatable.
     pub fn open_or_create(state_dir: impl Into<PathBuf>) -> Result<Self, StorageError> {
         let path = state_dir.into();
-        if !path.exists() {
-            fs::create_dir_all(&path)?;
-        }
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(StorageError::UnsafePath(format!(
-                "sender state directory '{}' is unsafe",
-                path.display()
-            )));
-        }
+        let dir = open_or_create_verified_root_dir(&path)?;
         Ok(Self {
-            state_dir_path: path,
+            state_dir: Arc::new(dir),
         })
     }
 
@@ -254,7 +248,7 @@ impl SenderStateStore {
     /// Returns [`StorageError`] on serialization, validation, or I/O error.
     pub fn save(&self, record: &SenderTransferRecord) -> Result<(), StorageError> {
         validate_sender_record(record)?;
-        let dir = Dir::open_ambient_dir(&self.state_dir_path, ambient_authority())?;
+        let dir = &*self.state_dir;
 
         let mut payload_bytes = Vec::new();
         ciborium::into_writer(record, &mut payload_bytes)
@@ -277,7 +271,7 @@ impl SenderStateStore {
 
         let name = record_filename(record.transfer_id);
         let tmp = format!("{name}.tmp");
-        atomic_write_and_replace(&dir, &tmp, &name, &encoded)
+        atomic_write_and_replace(dir, &tmp, &name, &encoded)
     }
 
     /// Loads and cryptographically validates `<transfer_id>.sender.cbor`.
@@ -285,13 +279,14 @@ impl SenderStateStore {
     /// # Errors
     /// Returns [`StorageError::ResumeMismatch`] or [`StorageError::ManifestCorrupt`] if missing or tampered.
     pub fn load(&self, transfer_id: TransferId) -> Result<SenderTransferRecord, StorageError> {
-        let dir = Dir::open_ambient_dir(&self.state_dir_path, ambient_authority())?;
+        let dir = &*self.state_dir;
         let name = record_filename(transfer_id);
         if !dir.exists(&name) {
             return Err(StorageError::ResumeMismatch(format!(
                 "no saved sender transfer record for {transfer_id}"
             )));
         }
+        verify_child_not_reparse_or_symlink(dir, &name)?;
         let mut file = dir.open(&name)?.into_std();
         let len = file.metadata()?.len();
         if len == 0 || len > MAX_MANIFEST_SIZE_BYTES as u64 {
@@ -331,9 +326,10 @@ impl SenderStateStore {
     /// # Errors
     /// Returns [`StorageError::Io`] on removal failure (ignores missing file).
     pub fn remove(&self, transfer_id: TransferId) -> Result<(), StorageError> {
-        let dir = Dir::open_ambient_dir(&self.state_dir_path, ambient_authority())?;
+        let dir = &*self.state_dir;
         let name = record_filename(transfer_id);
         if dir.exists(&name) {
+            verify_child_not_reparse_or_symlink(dir, &name)?;
             dir.remove_file(&name)?;
         }
         Ok(())

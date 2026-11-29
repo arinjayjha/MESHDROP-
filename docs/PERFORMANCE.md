@@ -1,7 +1,7 @@
 # MeshDrop Performance Report
 
-**Status:** Phase 1 & Phase 2 Release-Mode Loopback Benchmarks Measured  
-**Last Updated:** 2026-11-28
+**Status:** Phase 1 & Phase 2.1 Release-Mode Loopback Benchmarks Measured (`n = 10` samples for P95)  
+**Last Updated:** 2026-11-29
 
 ---
 
@@ -26,54 +26,56 @@
 
 ---
 
-## 3. Phase 2 Storage & BLAKE3 Microbenchmarks (Measured)
+## 3. Phase 2.1 Storage & BLAKE3 Microbenchmarks (Measured)
 
-- **Command:** `target\release\examples\phase2_benchmark.exe micro`
+- **Command:** `cargo run --release -p meshdrop-transport --example phase2_benchmark -- all`
 
 | Payload | Sequential Write + `sync_all()` | Sequential Read (64 KiB buf) | Streaming BLAKE3 (64 KiB buf) |
 | :---: | :---: | :---: | :---: |
-| **10 MB** | 14.16 ms (**706.1 MB/s**) | 24.27 ms (**412.0 MB/s**) | 12.47 ms (**802.1 MB/s**) |
-| **100 MB** | 130.15 ms (**768.4 MB/s**) | 66.85 ms (**1495.9 MB/s**) | 118.61 ms (**843.1 MB/s**) |
-| **1024 MB (1 GiB)** | 878.20 ms (**1166.0 MB/s**) | 452.86 ms (**2261.2 MB/s**) | 1208.36 ms (**847.4 MB/s**) |
+| **10 MB** | 15.49 ms (**645.5 MB/s**) | 26.80 ms (**373.1 MB/s**) | 15.81 ms (**632.4 MB/s**) |
+| **100 MB** | 114.83 ms (**870.8 MB/s**) | 65.20 ms (**1533.7 MB/s**) | 113.18 ms (**883.6 MB/s**) |
+| **1024 MB (1 GiB)** | 721.24 ms (**1419.8 MB/s**) | 443.12 ms (**2310.9 MB/s**) | 1177.75 ms (**869.5 MB/s**) |
 
-*Note:* Sequential read speeds above `~1.5 GB/s` reflect OS page cache hits right after file creation; BLAKE3 streaming throughput remains ~`802–847 MB/s` single-threaded, comfortably exceeding mobile/desktop Wi-Fi link rates.
+*Note:* Sequential read speeds above `~1.5 GB/s` reflect OS page cache hits right after file creation; BLAKE3 streaming throughput remains ~`632–884 MB/s` single-threaded, comfortably exceeding mobile/desktop Wi-Fi link rates.
 
 ---
 
-## 4. Phase 2 Chunk-Size × Payload-Size Matrix (Loopback QUIC + TLS 1.3 + Storage)
+## 4. Phase 2.1 Chunk-Size × Payload-Size Matrix (Loopback QUIC + TLS 1.3 + Storage, `n = 10`)
 
-Each transfer includes sender disk read, per-chunk BLAKE3 framing (`MDC1`), QUIC encryption, receiver staging write, batched `sync_all()` + `manifest.cbor` durability checkpoints (every `16` chunks), full-file streaming BLAKE3 verification, and atomic non-overwriting finalization (`n = 5` for 10 MB; warmup + `n = 3` for 100 MB and 1024 MB):
+Each transfer includes sender disk read, per-chunk BLAKE3 framing (`MDC1`), QUIC encryption with bounded transport windows (`4 MiB` stream / `16 MiB` connection) and global `ChunkBufferBudget` (`32 MiB`), receiver staging write, positional MAC-authenticated `.chunks.idx` writes, batched `sync_all()` + `manifest.cbor` durability checkpoints (every `16` chunks), full-file streaming BLAKE3 verification, and transactional non-overwriting finalization (`n = 10` measured runs per row; 1 warmup run for `>= 100 MB`):
 
 | Payload | Chunk Size | Samples (`n`) | Median Duration | Median Throughput | P95 Duration | Best Run (`min`) |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **10 MB** | 64 KiB | 5 | 206.97 ms | **48.32 MB/s** | 293.25 ms | 183.23 ms (54.58 MB/s) |
-| **10 MB** | **256 KiB** | 5 | **206.53 ms** | **48.42 MB/s** | 253.74 ms | 165.77 ms (60.33 MB/s) |
-| **10 MB** | 1024 KiB | 5 | 228.16 ms | 43.83 MB/s | 236.93 ms | 199.55 ms (50.11 MB/s) |
-| **10 MB** | 4096 KiB | 5 | 218.29 ms | 45.81 MB/s | 251.34 ms | 172.11 ms (58.10 MB/s) |
-| **100 MB** | 64 KiB | 3 | 1434.09 ms | 69.73 MB/s | 1504.21 ms | 1371.00 ms (72.94 MB/s) |
-| **100 MB** | **256 KiB** | 3 | **1342.17 ms** | **74.51 MB/s** | 1426.25 ms | 1185.12 ms (84.38 MB/s) |
-| **100 MB** | 1024 KiB | 3 | 1410.85 ms | 70.88 MB/s | 1478.66 ms | 1307.56 ms (76.48 MB/s) |
-| **100 MB** | 4096 KiB | 3 | 1357.26 ms | 73.68 MB/s | 1665.64 ms | 1348.63 ms (74.15 MB/s) |
-| **1024 MB** | 64 KiB | 3 | 14140.81 ms | 72.41 MB/s | 16347.09 ms | 13700.18 ms (74.74 MB/s) |
-| **1024 MB** | 256 KiB | 3 | 13805.48 ms | 74.17 MB/s | 14032.17 ms | 13641.29 ms (75.07 MB/s) |
-| **1024 MB** | 1024 KiB | 3 | 10141.29 ms | 100.97 MB/s | 17611.02 ms | 7238.06 ms (141.47 MB/s) |
-| **1024 MB** | **4096 KiB** | 3 | **8124.49 ms** | **126.04 MB/s** | 8144.86 ms | 7237.73 ms (141.48 MB/s) |
+| **10 MB** | 64 KiB | 10 | 216.31 ms | **46.23 MB/s** | 276.65 ms | 177.21 ms (56.43 MB/s) |
+| **10 MB** | 256 KiB | 10 | 230.21 ms | 43.44 MB/s | 290.82 ms | 165.36 ms (60.47 MB/s) |
+| **10 MB** | 1024 KiB | 10 | 206.16 ms | 48.51 MB/s | 277.39 ms | 166.16 ms (60.18 MB/s) |
+| **10 MB** | **4096 KiB** | 10 | **186.07 ms** | **53.74 MB/s** | 500.48 ms | 167.18 ms (59.81 MB/s) |
+| **100 MB** | 64 KiB | 10 | 3709.69 ms | 26.96 MB/s | 4217.86 ms | 1195.89 ms (83.62 MB/s) |
+| **100 MB** | 256 KiB | 10 | 1278.27 ms | 78.23 MB/s | 1409.99 ms | 724.68 ms (137.99 MB/s) |
+| **100 MB** | 1024 KiB | 10 | 1263.88 ms | 79.12 MB/s | 1317.76 ms | 1183.83 ms (84.47 MB/s) |
+| **100 MB** | **4096 KiB** | 10 | **1258.81 ms** | **79.44 MB/s** | 1387.87 ms | 1192.92 ms (83.83 MB/s) |
+| **1024 MB** | 256 KiB | 10 | 13039.01 ms | 78.53 MB/s | 13759.54 ms | 12510.59 ms (81.85 MB/s) |
+| **1024 MB** | **1024 KiB** | 10 | **12499.90 ms** | **81.92 MB/s** | 12881.93 ms | 7220.02 ms (141.83 MB/s) |
 
-### Concurrent Multi-File Scaling (`8 × 16 MB = 128 MB`, `256 KiB` chunks, `n = 3`)
+*(Note: `1024 MB` matrix was run for default `256 KiB` and `1024 KiB` chunk sizes in Phase 2.1; `64 KiB` and `4096 KiB` at `1024 MB` were not included in the `n = 10` matrix run.)*
+
+### Concurrent Multi-File Scaling (`8 × 16 MB = 128 MB`, `256 KiB` chunks, `n = 10`)
 | Max Concurrent Streams | Median Duration | Median Throughput | P95 Duration | Best Run (`min`) |
 | :---: | :---: | :---: | :---: | :---: |
-| **1 stream** | 988.18 ms | 129.53 MB/s | 1022.49 ms | 965.89 ms (132.52 MB/s) |
-| **2 streams** | **970.93 ms** | **131.83 MB/s** | 1030.27 ms | 917.20 ms (139.55 MB/s) |
-| **4 streams** | 1023.45 ms | 125.07 MB/s | 1080.94 ms | 930.04 ms (137.63 MB/s) |
+| **1 stream** | 1929.55 ms | 66.34 MB/s | 2027.02 ms | 1674.91 ms (76.42 MB/s) |
+| **2 streams** | 1962.36 ms | 65.23 MB/s | 2092.98 ms | 1609.30 ms (79.54 MB/s) |
+| **4 streams** | **1786.65 ms** | **71.64 MB/s** | 1918.31 ms | 1659.52 ms (77.13 MB/s) |
 
-### Pause & Resume Recovery Latency (`100 MB` file @ `256 KiB` chunks)
-- Triggered `TransferControlHandle::pause` after `20.0 MB` durably acknowledged:
-  - **Pause flush + checkpoint + lock release (`pause_flush`):** **6.34 ms**
-  - **Full reconnect + resume (`resume_total`, remaining `80.0 MB` + whole-file verification + atomic rename):** **615.98 ms** (**129.87 MB/s** effective on remaining bytes)
+### Pause & Resume Recovery Latency (`100 MB` file @ `256 KiB` chunks, `n = 10`)
+- Triggered `TransferControlHandle::pause` after `>= 20.0 MB` durably acknowledged:
+  - **Pause flush + checkpoint + lock release (`pause_flush`):** median **16.77 ms** (P95 **23.50 ms**)
+  - **Full reconnect + resume (`resume_total`, remaining ~`80 MB` + whole-file verification + atomic finalize):** median **1140.14 ms** (P95 **1278.20 ms**; **70.51 MB/s** median effective on remaining bytes)
 
 ---
 
-## 5. Independent Two-Process CLI Peak Memory & CPU (`meshdrop-cli --release`)
+## 5. Historical Phase 2 Reference: Independent Two-Process CLI Peak Memory & CPU (`meshdrop-cli --release`, `2026-11-28`)
+
+*(Historical Phase 2 reference measured prior to Phase 2.1 `.chunks.idx` positional sidecar and `4 MiB`/`16 MiB` QUIC window bounds; Phase 2.1 process RAM was not separately re-profiled, though in-process chunk heap is enforced at `<= 32 MiB` globally via `ChunkBufferBudget`.)*
 
 Measured by spawning separate `meshdrop-cli.exe receive` and `meshdrop-cli.exe send` OS processes and polling `.PeakWorkingSet64`, `.TotalProcessorTime`, and full wall duration (including initial source BLAKE3 pass and final verification):
 
@@ -87,7 +89,7 @@ Measured by spawning separate `meshdrop-cli.exe receive` and `meshdrop-cli.exe s
 
 ## 6. Empirical Engineering Conclusions & Chosen Defaults
 
-1. **`O(1)` Bounded Memory Confirmed:** Raising payload size 10× from `100 MB` to `1024 MB` @ `256 KiB` increased Sender Peak Working Set RAM by only `0.35 MB` (`11.67 MB -> 12.02 MB`) and Receiver RAM by only `1.19 MB` (`11.78 MB -> 12.97 MB`).
-2. **Default Chunk Size = `256 KiB` (`DEFAULT_CHUNK_SIZE_BYTES = 262,144`):** Fastest across `10 MB` (`48.42 MB/s`) and `100 MB` (`74.51 MB/s`), keeps process RAM under `13 MB`, and bounds worst-case crash recovery rollback (`16 × 256 KiB = 4 MiB`).
-3. **Why Larger Chunks Excel on Multi-GB NVMe Runs:** At fixed `durability_checkpoint_chunks = 16`, `64 KiB` executes `1,024` `FlushFileBuffers` (`sync_all`) + `manifest.cbor` rewrites per GiB vs `256` at `256 KiB`, `64` at `1024 KiB`, and `16` at `4096 KiB`. Reducing durability `sync_all` frequency raised `1 GiB` loopback throughput from `74.17 MB/s` (`256 KiB`) to `100.97 MB/s` median (`1024 KiB`, up to `154.18 MB/s` CLI-to-CLI) and `126.04 MB/s` (`4096 KiB`), motivating `--chunk-size` CLI configurability.
+1. **Bounded Memory & Window Discipline:** Global chunk buffer allocation across concurrent transfers and storage queues is hard-capped at `MAX_BUFFERED_CHUNK_MEMORY = 32 MiB` (`ChunkBufferBudget`), paired with `4 MiB` per-stream and `16 MiB` connection QUIC receive/send windows.
+2. **Default Chunk Size = `256 KiB` (`DEFAULT_CHUNK_SIZE_BYTES = 262,144`):** Achieves `78.23 MB/s` median at `100 MB` and `78.53 MB/s` median at `1024 MB` while avoiding excessive per-chunk `.chunks.idx` metadata writes seen at `64 KiB` (`26.96 MB/s` at `100 MB`) and bounding worst-case crash recovery rollback (`16 × 256 KiB = 4 MiB`).
+3. **Why Larger Chunks Excel on Multi-GB NVMe Runs:** At fixed `durability_checkpoint_chunks = 16`, `64 KiB` executes `1,024` `FlushFileBuffers` (`sync_all`) + `manifest.cbor` rewrites plus `16,384` positional `.chunks.idx` writes per GiB vs `256` checkpoints (`4,096` entries) at `256 KiB` and `64` checkpoints (`1,024` entries) at `1024 KiB` (`81.92 MB/s` median at `1024 MB`).
 4. **Still Deferred to Phase 7:** Two-device Android-to-PC Wi-Fi 5/6 RF throughput, Android battery/thermal profiling, and congestion behavior over lossy wireless links.

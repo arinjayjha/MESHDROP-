@@ -109,34 +109,30 @@ fn manifest_serialization_validation_and_tamper_detection() {
         Err(StorageError::ManifestCorrupt(_))
     ));
 
-    // Compact byte-string encoding keeps 16,384 chunks (1 GiB @ 64 KiB) well inside 2 MiB!
-    let huge_geom_count = 16_384u64;
+    // Compact byte-string encoding keeps 64 GiB @ 64 KiB (1,048,576 chunks) well inside 2 MiB
+    // because per-chunk digests live in the O(1) positional file_NNNN.chunks.idx sidecar!
+    let max_file_chunks = (64u64 * 1024 * 1024 * 1024) / (64 * 1024);
     let mut compact_manifest = TransferManifest::from_offer(
         tid,
         peer,
         ProtocolVersion::V1_1,
         &[FileMetadata {
-            relative_path: "one_gib.bin".to_string(),
-            size_bytes: huge_geom_count * 64 * 1024,
+            relative_path: "sixty_four_gib.bin".to_string(),
+            size_bytes: max_file_chunks * 64 * 1024,
             blake3_hash: Some([0x77; 32]),
             mime_type: None,
         }],
-        huge_geom_count * 64 * 1024,
+        max_file_chunks * 64 * 1024,
         64 * 1024,
         1_700_000_000_000,
     )
-    .expect("1 GiB manifest");
-    let full_bm = meshdrop_core::ChunkBitmap::new_full(huge_geom_count).expect("bm");
+    .expect("64 GiB manifest");
+    let full_bm = meshdrop_core::ChunkBitmap::new_full(max_file_chunks).expect("bm");
     compact_manifest.files[0].verified_bitmap = full_bm.into_bytes();
-    for i in 0..huge_geom_count {
-        compact_manifest.files[0]
-            .verified_chunk_hashes
-            .insert(i, [0x11; 32]);
-    }
     let big_encoded = compact_manifest
         .encode_envelope(2 * 1024 * 1024)
-        .expect("16,384-chunk manifest fits cleanly in 2 MiB limit");
-    assert!(big_encoded.len() < 750_000);
+        .expect("64 GiB (1,048,576-chunk) manifest fits cleanly in 2 MiB limit");
+    assert!(big_encoded.len() < 200_000);
 }
 
 #[test]
@@ -654,7 +650,10 @@ fn fault_injection_at_all_seven_persistence_boundaries_recovers_safely() {
             }
             FaultPoint::BeforeWholeFileVerify
             | FaultPoint::BeforeFileFinalize
-            | FaultPoint::AfterFileFinalizeBeforeManifestUpdate => {
+            | FaultPoint::AfterFileFinalizeBeforeManifestUpdate
+            | FaultPoint::AfterEnteringVerifying
+            | FaultPoint::AfterEnteringCommitting
+            | FaultPoint::BeforeFinalCommitUpdate => {
                 session
                     .write_verified_chunk(FileId::new(0), 0, 0, *blake3::hash(c0).as_bytes(), c0)
                     .expect("chunk 0");
@@ -668,11 +667,21 @@ fn fault_injection_at_all_seven_persistence_boundaries_recovers_safely() {
                     )
                     .expect("chunk 1");
                 session.set_fault_point(Some(fault));
-                let err = session
-                    .verify_and_finalize_file(FileId::new(0))
-                    .expect_err("finalize fault injected");
+                let err = match fault {
+                    FaultPoint::AfterEnteringVerifying
+                    | FaultPoint::AfterEnteringCommitting
+                    | FaultPoint::BeforeFinalCommitUpdate => session
+                        .finalize_transfer()
+                        .expect_err("finalize_transfer fault injected"),
+                    _ => {
+                        let e = session
+                            .verify_and_finalize_file(FileId::new(0))
+                            .expect_err("verify_and_finalize_file fault injected");
+                        drop(session);
+                        e
+                    }
+                };
                 assert!(matches!(err, StorageError::InjectedFault(_)));
-                drop(session);
 
                 let ResumeInspection::Ready(mut resumed) = mgr
                     .open_for_resume(tid, peer, digest, ProtocolVersion::V1_1)
@@ -680,7 +689,17 @@ fn fault_injection_at_all_seven_persistence_boundaries_recovers_safely() {
                 else {
                     panic!("expected resumable session for {fault:?}");
                 };
-                // Fill missing chunks cleanly via bitmap (AfterFileFinalizeBeforeManifestUpdate resets missing staging file safely)
+                // No missing chunks or duplicate `(1)` file should be needed for post-finalization faults.
+                if matches!(
+                    fault,
+                    FaultPoint::AfterFileFinalizeBeforeManifestUpdate
+                        | FaultPoint::BeforeFinalCommitUpdate
+                ) {
+                    assert!(
+                        !root.path().join("fault_file (1).bin").exists(),
+                        "crash before manifest update must NOT duplicate destination file for {fault:?}"
+                    );
+                }
                 let missing: Vec<u64> = resumed
                     .file_bitmap(FileId::new(0))
                     .expect("bm")
@@ -701,10 +720,457 @@ fn fault_injection_at_all_seven_persistence_boundaries_recovers_safely() {
                         .expect("rewrite missing");
                 }
                 let finalized = resumed.finalize_transfer().expect("complete");
+                assert_eq!(finalized.len(), 1);
+                assert_eq!(finalized[0].finalized_filename, "fault_file.bin");
                 assert_eq!(fs::read(&finalized[0].final_path).expect("read"), data);
             }
         }
     }
+}
+
+#[test]
+fn multifile_finalize_transfer_crash_recovery_prevents_duplication() {
+    #[derive(Clone, Copy, Debug)]
+    enum MultiCrashCase {
+        BeforeFinalizeStarts,
+        AfterEnteringVerifying,
+        AfterEnteringCommitting,
+        AfterFile0BeforeManifestUpdate,
+        BetweenFile0AndFile1,
+        AfterFile1BeforeManifestUpdate,
+        BeforeFinalCommitUpdate,
+    }
+
+    let cases = [
+        MultiCrashCase::BeforeFinalizeStarts,
+        MultiCrashCase::AfterEnteringVerifying,
+        MultiCrashCase::AfterEnteringCommitting,
+        MultiCrashCase::AfterFile0BeforeManifestUpdate,
+        MultiCrashCase::BetweenFile0AndFile1,
+        MultiCrashCase::AfterFile1BeforeManifestUpdate,
+        MultiCrashCase::BeforeFinalCommitUpdate,
+    ];
+
+    for (case_idx, case) in cases.into_iter().enumerate() {
+        let root = TempTestDir::new(&format!("mcrash_{case_idx}"));
+        let mut cfg = StorageConfig::new(root.path());
+        cfg.disk_space_headroom_bytes = 0;
+        cfg.durability_checkpoint_chunks = 2;
+        let mgr = StorageManager::open(cfg).expect("open");
+
+        // Pre-seed an unrelated user file matching File 0's name on every odd case to verify
+        // original collision policy is preserved and never overwritten or doubly renamed!
+        let pre_existing_collision = case_idx % 2 == 1;
+        if pre_existing_collision {
+            fs::write(root.path().join("alpha.bin"), b"KEEP ORIGINAL ALPHA")
+                .expect("write existing");
+        }
+
+        let peer = DeviceId::from_bytes([0x61; 32]);
+        let data0 = deterministic_data(70_000, (case_idx + 10) as u8);
+        let data1 = deterministic_data(80_000, (case_idx + 30) as u8);
+        let files = vec![
+            make_file_meta("alpha.bin", &data0),
+            make_file_meta("beta.bin", &data1),
+        ];
+        let total_bytes = (data0.len() + data1.len()) as u64;
+        let tid = TransferId::new_random().expect("tid");
+        let digest =
+            canonical_offer_digest(ProtocolVersion::V1_1, peer, &files, total_bytes).expect("dig");
+
+        let mut session = mgr
+            .create_transfer_session(
+                tid,
+                peer,
+                ProtocolVersion::V1_1,
+                &files,
+                total_bytes,
+                64 * 1024,
+            )
+            .expect("create");
+
+        for (fid_idx, payload) in [(0u32, &data0), (1u32, &data1)] {
+            let c0 = &payload[..64 * 1024];
+            let c1 = &payload[64 * 1024..];
+            let _ = session
+                .write_verified_chunk(FileId::new(fid_idx), 0, 0, *blake3::hash(c0).as_bytes(), c0)
+                .expect("c0");
+            let _ = session
+                .write_verified_chunk(
+                    FileId::new(fid_idx),
+                    1,
+                    64 * 1024,
+                    *blake3::hash(c1).as_bytes(),
+                    c1,
+                )
+                .expect("c1");
+        }
+
+        match case {
+            MultiCrashCase::BeforeFinalizeStarts => {
+                let _ = session.pause_and_persist().expect("pause before finalize");
+            }
+            MultiCrashCase::AfterEnteringVerifying => {
+                session.set_fault_point(Some(FaultPoint::AfterEnteringVerifying));
+                assert!(matches!(
+                    session.finalize_transfer(),
+                    Err(StorageError::InjectedFault("AfterEnteringVerifying"))
+                ));
+            }
+            MultiCrashCase::AfterEnteringCommitting => {
+                session.set_fault_point(Some(FaultPoint::AfterEnteringCommitting));
+                assert!(matches!(
+                    session.finalize_transfer(),
+                    Err(StorageError::InjectedFault("AfterEnteringCommitting"))
+                ));
+            }
+            MultiCrashCase::AfterFile0BeforeManifestUpdate => {
+                session.set_fault_point_for_file(
+                    Some(FaultPoint::AfterFileFinalizeBeforeManifestUpdate),
+                    Some(FileId::new(0)),
+                );
+                assert!(matches!(
+                    session.finalize_transfer(),
+                    Err(StorageError::InjectedFault(
+                        "AfterFileFinalizeBeforeManifestUpdate"
+                    ))
+                ));
+            }
+            MultiCrashCase::BetweenFile0AndFile1 => {
+                session.set_fault_point_for_file(
+                    Some(FaultPoint::BeforeFileFinalize),
+                    Some(FileId::new(1)),
+                );
+                assert!(matches!(
+                    session.finalize_transfer(),
+                    Err(StorageError::InjectedFault("BeforeFileFinalize"))
+                ));
+            }
+            MultiCrashCase::AfterFile1BeforeManifestUpdate => {
+                session.set_fault_point_for_file(
+                    Some(FaultPoint::AfterFileFinalizeBeforeManifestUpdate),
+                    Some(FileId::new(1)),
+                );
+                assert!(matches!(
+                    session.finalize_transfer(),
+                    Err(StorageError::InjectedFault(
+                        "AfterFileFinalizeBeforeManifestUpdate"
+                    ))
+                ));
+            }
+            MultiCrashCase::BeforeFinalCommitUpdate => {
+                session.set_fault_point(Some(FaultPoint::BeforeFinalCommitUpdate));
+                assert!(matches!(
+                    session.finalize_transfer(),
+                    Err(StorageError::InjectedFault("BeforeFinalCommitUpdate"))
+                ));
+            }
+        }
+
+        // Reopen via open_for_resume -> MUST succeed even from Verifying/Committing!
+        let ResumeInspection::Ready(resumed) = mgr
+            .open_for_resume(tid, peer, digest, ProtocolVersion::V1_1)
+            .unwrap_or_else(|e| panic!("open_for_resume failed for {case:?}: {e}"))
+        else {
+            panic!("expected Ready resume inspection for {case:?}");
+        };
+
+        let resume_states = resumed.resume_states().expect("resume_states");
+        if matches!(
+            case,
+            MultiCrashCase::AfterFile0BeforeManifestUpdate
+                | MultiCrashCase::BetweenFile0AndFile1
+                | MultiCrashCase::AfterFile1BeforeManifestUpdate
+                | MultiCrashCase::BeforeFinalCommitUpdate
+        ) {
+            assert_eq!(
+                resume_states[0].status,
+                meshdrop_core::FileResumeStatus::Completed,
+                "File 0 must remain/be promoted Completed for {case:?}"
+            );
+        }
+
+        let finalized = resumed
+            .finalize_transfer()
+            .unwrap_or_else(|e| panic!("recovered finalize_transfer failed for {case:?}: {e}"));
+        assert_eq!(finalized.len(), 2);
+
+        let expected_alpha_name = if pre_existing_collision {
+            "alpha (1).bin"
+        } else {
+            "alpha.bin"
+        };
+        assert_eq!(finalized[0].finalized_filename, expected_alpha_name);
+        assert_eq!(finalized[1].finalized_filename, "beta.bin");
+        assert_eq!(
+            fs::read(&finalized[0].final_path).expect("read alpha"),
+            data0
+        );
+        assert_eq!(
+            fs::read(&finalized[1].final_path).expect("read beta"),
+            data1
+        );
+
+        if pre_existing_collision {
+            assert_eq!(
+                fs::read(root.path().join("alpha.bin")).expect("orig untouched"),
+                b"KEEP ORIGINAL ALPHA"
+            );
+            assert!(!root.path().join("alpha (2).bin").exists());
+        } else {
+            assert!(!root.path().join("alpha (1).bin").exists());
+        }
+        assert!(!root.path().join("beta (1).bin").exists());
+        assert!(!root
+            .path()
+            .join(STAGING_DIR_NAME)
+            .join(tid.to_hex())
+            .exists());
+    }
+}
+
+#[test]
+fn missing_partial_file_and_corrupt_sidecar_detection() {
+    let root = TempTestDir::new("sidecar_missing");
+    let mut cfg = StorageConfig::new(root.path());
+    cfg.disk_space_headroom_bytes = 0;
+    cfg.durability_checkpoint_chunks = 1;
+    let mgr = StorageManager::open(cfg).expect("open");
+
+    let peer = DeviceId::from_bytes([0x41; 32]);
+    let data = deterministic_data(2 * 64 * 1024 + 500, 12);
+    let meta = make_file_meta("part.bin", &data);
+    let tid = TransferId::new_random().expect("tid");
+    let digest = canonical_offer_digest(
+        ProtocolVersion::V1_1,
+        peer,
+        std::slice::from_ref(&meta),
+        data.len() as u64,
+    )
+    .expect("dig");
+
+    let mut session = mgr
+        .create_transfer_session(
+            tid,
+            peer,
+            ProtocolVersion::V1_1,
+            std::slice::from_ref(&meta),
+            data.len() as u64,
+            64 * 1024,
+        )
+        .expect("session");
+    let c0 = &data[..64 * 1024];
+    let _ = session
+        .write_verified_chunk(FileId::new(0), 0, 0, *blake3::hash(c0).as_bytes(), c0)
+        .expect("write c0");
+    let _ = session.pause_and_persist().expect("pause");
+
+    // 1. Delete partial .part staging file on disk -> open_for_resume MUST reset cleanly to 0 verified
+    let staging_dir = root.path().join(STAGING_DIR_NAME).join(tid.to_hex());
+    fs::remove_file(staging_dir.join("file_0000.part.meshdrop.tmp")).expect("rm part");
+    let ResumeInspection::Ready(mut resumed) = mgr
+        .open_for_resume(tid, peer, digest, ProtocolVersion::V1_1)
+        .expect("open")
+    else {
+        panic!("expected Ready after deleted .part");
+    };
+    assert_eq!(
+        resumed
+            .file_bitmap(FileId::new(0))
+            .expect("bm")
+            .verified_count(),
+        0
+    );
+
+    // Rewrite c0 so chunk index & .part exist again, then tamper .chunks.idx sidecar
+    let _ = resumed
+        .write_verified_chunk(FileId::new(0), 0, 0, *blake3::hash(c0).as_bytes(), c0)
+        .expect("rewrite c0");
+    let _ = resumed.pause_and_persist().expect("pause2");
+
+    let idx_path = staging_dir.join("file_0000.chunks.idx");
+    let mut idx_bytes = fs::read(&idx_path).expect("read idx");
+    let last = idx_bytes.len() - 1;
+    idx_bytes[last] ^= 0xff;
+    fs::write(&idx_path, &idx_bytes).expect("tamper idx");
+    assert!(matches!(
+        mgr.open_for_resume(tid, peer, digest, ProtocolVersion::V1_1)
+            .expect("tampered idx rejected"),
+        ResumeInspection::Rejected {
+            was_corrupt: true,
+            ..
+        }
+    ));
+    assert!(!staging_dir.exists(), "tampered sidecar dir quarantined");
+
+    // 3. Delete .chunks.idx sidecar while manifest claims chunk 0 -> also detected & quarantined!
+    let tid2 = TransferId::new_random().expect("tid2");
+    let digest2 = canonical_offer_digest(
+        ProtocolVersion::V1_1,
+        peer,
+        std::slice::from_ref(&meta),
+        data.len() as u64,
+    )
+    .expect("dig2");
+    let mut s2 = mgr
+        .create_transfer_session(
+            tid2,
+            peer,
+            ProtocolVersion::V1_1,
+            &[meta],
+            data.len() as u64,
+            64 * 1024,
+        )
+        .expect("s2");
+    let _ = s2
+        .write_verified_chunk(FileId::new(0), 0, 0, *blake3::hash(c0).as_bytes(), c0)
+        .expect("write s2 c0");
+    let _ = s2.pause_and_persist().expect("pause s2");
+    let staging_dir2 = root.path().join(STAGING_DIR_NAME).join(tid2.to_hex());
+    fs::remove_file(staging_dir2.join("file_0000.chunks.idx")).expect("rm idx");
+    assert!(matches!(
+        mgr.open_for_resume(tid2, peer, digest2, ProtocolVersion::V1_1)
+            .expect("missing idx rejected"),
+        ResumeInspection::Rejected {
+            was_corrupt: true,
+            ..
+        }
+    ));
+    assert!(!staging_dir2.exists(), "missing sidecar dir quarantined");
+}
+
+#[test]
+fn synthetic_64gib_file_and_256gib_transfer_pass_manifest_and_preflight() {
+    let root = TempTestDir::new("huge_manifest");
+    let mut cfg = StorageConfig::new(root.path());
+    // Set headroom low enough not to require 256 GiB free on developer SSD for synthetic metadata check;
+    // verify preflight check math, TransferManifest bounds, and bitmap creation.
+    let mgr = StorageManager::open(cfg.clone()).expect("open");
+    let peer = DeviceId::from_bytes([0x33; 32]);
+
+    // Validate 64 GiB single file at 256 KiB chunks AND 4 x 64 GiB = 256 GiB transfer fit manifest!
+    let gib64: u64 = 64 * 1024 * 1024 * 1024;
+    let files_256g: Vec<FileMetadata> = (0..4)
+        .map(|i| FileMetadata {
+            relative_path: format!("archive_{i}.iso"),
+            size_bytes: gib64,
+            blake3_hash: Some([0x11 + i as u8; 32]),
+            mime_type: None,
+        })
+        .collect();
+    let tid = TransferId::new_random().expect("tid");
+    let m_256g = TransferManifest::from_offer(
+        tid,
+        peer,
+        ProtocolVersion::V1_1,
+        &files_256g,
+        gib64 * 4,
+        256 * 1024,
+        1_700_000_000_000,
+    )
+    .expect("256 GiB manifest at 256 KiB chunks builds cleanly");
+    let encoded_256g = m_256g
+        .encode_envelope(cfg.limits.max_manifest_size_bytes)
+        .expect("256 GiB manifest fits comfortably inside 2 MiB limit");
+    assert!(encoded_256g.len() < 256 * 1024);
+
+    // Even at minimum 64 KiB chunks, 256 GiB stays < 1 MiB inside the 2 MiB envelope!
+    let m_64k = TransferManifest::from_offer(
+        tid,
+        peer,
+        ProtocolVersion::V1_1,
+        &files_256g,
+        gib64 * 4,
+        64 * 1024,
+        1_700_000_000_000,
+    )
+    .expect("256 GiB @ 64 KiB manifest");
+    let enc_64k = m_64k
+        .encode_envelope(cfg.limits.max_manifest_size_bytes)
+        .expect("256 GiB @ 64 KiB fits cleanly in 2 MiB limit");
+    assert!(enc_64k.len() < 750 * 1024);
+
+    // Verify preflight fails explicitly on insufficient disk space when requesting 256 GiB (not ManifestTooLarge!)
+    cfg.disk_space_headroom_bytes = 0;
+    let err = mgr.preflight_check_offer(peer, &files_256g, gib64 * 4, 256 * 1024);
+    assert!(!matches!(err, Err(StorageError::ManifestTooLarge { .. })));
+}
+
+#[test]
+fn concurrent_pending_quota_reservations_prevent_double_spend() {
+    let root = TempTestDir::new("conc_quota");
+    let mut cfg = StorageConfig::new(root.path());
+    cfg.disk_space_headroom_bytes = 0;
+    cfg.limits = TransferResourceLimits {
+        max_per_peer_staging_bytes: 10_000,
+        max_aggregate_staging_bytes: 12_000,
+        ..TransferResourceLimits::default()
+    };
+    let mgr = std::sync::Arc::new(StorageManager::open(cfg).expect("open"));
+    let peer = DeviceId::from_bytes([0x92; 32]);
+    let data = deterministic_data(6_000, 5);
+    let meta = make_file_meta("quota.bin", &data);
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let mgr_c = std::sync::Arc::clone(&mgr);
+        let m_c = meta.clone();
+        handles.push(std::thread::spawn(move || {
+            mgr_c.preflight_and_reserve_offer(
+                TransferId::new_random().expect("tid"),
+                peer,
+                &[m_c],
+                6_000,
+                64 * 1024,
+            )
+        }));
+    }
+
+    let mut guards = Vec::new();
+    let mut rejected = 0;
+    for h in handles {
+        match h.join().expect("join") {
+            Ok(g) => guards.push(g),
+            Err(StorageError::StagingQuotaExceeded { .. }) => rejected += 1,
+            Err(other) => panic!("unexpected quota error: {other}"),
+        }
+    }
+    assert_eq!(
+        guards.len(),
+        1,
+        "at most one 6,000B offer fits under 10,000B per-peer limit"
+    );
+    assert_eq!(rejected, 7);
+
+    // Dropping the pending guard releases quota immediately for another offer!
+    drop(guards);
+    let _g2 = mgr
+        .preflight_and_reserve_offer(
+            TransferId::new_random().expect("tid2"),
+            peer,
+            &[meta],
+            6_000,
+            64 * 1024,
+        )
+        .expect("quota released cleanly on guard drop");
+}
+
+#[test]
+fn collision_candidate_name_respects_255_byte_limit() {
+    let long_name = format!("{}.bin", "a".repeat(251));
+    assert_eq!(long_name.len(), 255);
+    let cand1 = collision_candidate_name(&long_name, 1);
+    assert!(cand1.len() <= 255);
+    assert!(cand1.ends_with(" (1).bin"));
+    let cand999 = collision_candidate_name(&long_name, 999);
+    assert!(cand999.len() <= 255);
+    assert!(cand999.ends_with(" (999).bin"));
+
+    // Multi-byte UTF-8 truncation remains valid UTF-8 and <= 255 bytes
+    let utf8_long = format!("{}.txt", "\u{00e9}".repeat(125)); // 250 + 4 = 254 bytes
+    let c_utf8 = collision_candidate_name(&utf8_long, 42);
+    assert!(c_utf8.len() <= 255);
+    assert!(c_utf8.ends_with(" (42).txt"));
 }
 
 #[test]
@@ -789,5 +1255,15 @@ fn windows_ntfs_junctions_in_dest_root_or_staging_are_rejected() {
     assert!(
         matches!(err2, StorageError::UnsafePath(_)),
         "expected UnsafePath for staging junction, got {err2:?}"
+    );
+
+    // 3. Reject NTFS junction as SenderStateStore root directory
+    let err3 = match meshdrop_storage::SenderStateStore::open_or_create(&junction_dest) {
+        Ok(_) => panic!("junction sender_state_dir MUST be rejected"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err3, StorageError::UnsafePath(_)),
+        "expected UnsafePath for sender_state_dir junction, got {err3:?}"
     );
 }

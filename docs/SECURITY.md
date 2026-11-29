@@ -1,7 +1,7 @@
 # MeshDrop Security Architecture
 
-**Status:** Phase 2 Complete (Transport, Data Plane, Storage Engine & CLI Controls Implemented)  
-**Last Updated:** 2026-11-28
+**Status:** Phase 2.1 Stabilized (Hardened Transport, Data Plane, Storage Engine & Resource Isolation Implemented)  
+**Last Updated:** 2026-11-29
 
 ---
 
@@ -20,7 +20,7 @@
 - **Identity & Capability Binding:**
   - `ClientHello.device.device_id` and `TransferOffer.sender_device_id` must match the authenticated TLS peer `DeviceId`.
   - Both peers independently compute `negotiate_capabilities()` and `canonical_offer_digest` (`MDCO-v1`); `Transfer::verify_binding()` binds state transitions to `(peer_device_id, transfer_id, offer_digest)`.
-- **Session & DoS Hardening:** Bounded `JoinSet`, Tokio `Semaphore` (global `16`, per-peer `2`, pending handshakes `32` with `incoming.refuse()`), stage deadlines (`5s` TLS, `5s` `ClientHello`, `10s` control frame, `60s` approval), and bounded approval queue (`16`).
+- **Session & DoS Hardening:** Bounded `JoinSet`, isolated Tokio `Semaphore` tiers (`max_concurrent_sessions = 16`, `max_sessions_per_peer = 2`, `max_pending_handshakes = 32` with `incoming.refuse()`, `max_pending_approvals = 8` acquired before interactive/policy `approve()`, and `max_active_transfers = 4` acquired strictly after approval), stage deadlines (`5s` TLS, `5s` `ClientHello`, `10s` control frame, `60s` approval), payload-only transfer inactivity clock (`30s`, immune to `Ping`/`Pong`), and bounded CLI approval queue (`16`).
 - **CSPRNG `TransferId`:** 128-bit `getrandom::fill`; never treated as proof of authorization on its own.
 - **Protocol Path Policy:** Rejects traversal (`..`), Windows ADS (`:`), `< > : " | ? *`, UNC paths, drive letters, padded reserved device names (`CON .txt`), C0/C1 controls, bidi-override spoofing chars, and NFC/case collisions.
 
@@ -30,9 +30,9 @@
 
 - **Handle-Relative, No-Follow Storage Containment (`meshdrop-storage`):**
   - Uses `cap-std` (`openat2` `RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH` / `openat` `O_NOFOLLOW` on POSIX; handle-relative traversal on Windows) plus explicit `FILE_FLAG_OPEN_REPARSE_POINT` handle verification (`FILE_ATTRIBUTE_REPARSE_POINT == 0`) on Windows NTFS so neither `dest_root` nor `.meshdrop-staging` nor destination targets can be redirected via symlinks or junctions while keeping `#![forbid(unsafe_code)]` workspace-wide.
-- **Tamper-Evident Manifests, Resume Binding & Source Verification:** `manifest.cbor` verifies `payload_blake3` and `MDCO-v1` `canonical_offer_digest`, locks transfers via `fs4::FileExt::try_lock`, and re-hashes every claimed chunk on resume before trusting partial state. On sender resume, `verify_sender_sources_unchanged` streams source files cleanly (64 KiB buffer) and rejects modified sources before sending missing chunks.
-- **Pre-Allocation Stream & Frame Bounds (`meshdrop-protocol` / `meshdrop-transport`):** Validates `FileStreamHeader` (`MDF1`), `ChunkFrameHeader` (`MDC1`), `StreamTrailer` (`MDE1`), `ChunkGeometry`, `payload_len <= chunk_size`, monotonic chunks, whole-file BLAKE3 before atomic non-overwriting commit, transfer inactivity deadlines (`30s`), and bounded buffered chunk memory (`32 MiB`).
-- **Phase 3 Identity (Planned):** Hardware-backed Android Keystore protection, QR pairing with ephemeral nonces, and revocable trust store.
+- **Tamper-Evident Manifests, Positional `.chunks.idx` Sidecars, Atomic Quotas & Source Verification:** `manifest.cbor` (`schema_version: 2`) verifies `payload_blake3` and `MDCO-v1` `canonical_offer_digest`, locks transfers via `fs4::FileExt::try_lock`, delegates per-chunk digests to `MDCI v1` positional `.chunks.idx` files (`49`-byte entries keyed by `(transfer_id, canonical_offer_digest, file_id, chunk_index, blake3)` MAC), prevents TOCTOU quota double-spend via atomic `QuotaCoordinator` + `PendingQuotaGuard`, and re-hashes every claimed chunk against `.chunks.idx` on resume before trusting partial state. On sender resume, `SenderStateStore` pins `state_dir` via handle-relative reparse validation (`Arc<Dir>`) and `verify_sender_sources_unchanged` streams source files cleanly (64 KiB buffer) before sending missing chunks.
+- **Pre-Allocation Stream & Global Memory Bounds (`meshdrop-protocol` / `meshdrop-transport`):** Validates `FileStreamHeader` (`MDF1`), `ChunkFrameHeader` (`MDC1`), `StreamTrailer` (`MDE1`), `ChunkGeometry`, `payload_len <= chunk_size`, all `ControlMessage` types (`TransferResumeRequest`, `TransferProgress`, `TransferResumeResponse`), monotonic chunks, whole-file BLAKE3 before transactional `finalize_transfer()` commit, payload-only inactivity deadlines (`30s`), bounded QUIC flow-control windows (`4 MiB` stream / `16 MiB` connection), and global RAII `ChunkBufferBudget` (`32 MiB`) across concurrent transfers and actor queues.
+- **Phase 3 Identity (Architecture Frozen — [ADR-0008](decisions/ADR-0008-phase3-identity-spki-and-dynamic-trust-store.md)):** SPKI-anchored `DeviceId` migration specification, hardware-backed Android Keystore target boundary, QR pairing with ephemeral nonces, and hot-reloadable dynamic `TrustStore` (planned for Phase 3; not implemented in Phase 2.1).
 
 ---
 

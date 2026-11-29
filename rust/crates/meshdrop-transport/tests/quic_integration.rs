@@ -747,9 +747,10 @@ async fn connection_to_unreachable_port_times_out_cleanly() {
     let (_, _, sender_id) = generate_self_signed_pem("sender").expect("sender cert");
     let (_, _, dummy_server) = generate_self_signed_pem("dummy").expect("dummy cert");
 
-    let sock = std::net::UdpSocket::bind(loopback()).expect("ephemeral udp");
-    let unused_addr = sock.local_addr().expect("local_addr");
-    drop(sock);
+    // Keep this UDP socket bound without reading/responding so no parallel test can reuse the
+    // ephemeral port and Windows does not emit ICMP Port Unreachable (WSAECONNRESET).
+    let silent_sock = std::net::UdpSocket::bind(loopback()).expect("ephemeral udp");
+    let unused_addr = silent_sock.local_addr().expect("local_addr");
 
     let client = MeshDropClient::bind(
         loopback(),
@@ -765,7 +766,15 @@ async fn connection_to_unreachable_port_times_out_cleanly() {
             Duration::from_millis(250),
         )
         .await;
-    assert!(matches!(res, Err(TransportError::ConnectTimeout { .. })));
+    drop(silent_sock);
+    let err = match res {
+        Ok(_) => panic!("unexpectedly connected to silent UDP socket"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, TransportError::ConnectTimeout { .. }),
+        "expected ConnectTimeout, got {err:?}"
+    );
     client.shutdown().await;
 }
 

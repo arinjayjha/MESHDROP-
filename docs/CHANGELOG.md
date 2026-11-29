@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Stabilized / Hardened (Phase 2.1 — 2026-11-29)
+- `meshdrop-core`: Added `MAX_FILENAME_SEGMENT_BYTES = 255` and enforced segment length bounds in `validate_segment()`.
+- `meshdrop-protocol`: Implemented `TransferResumeRequest::validate()` and `TransferProgress::validate()`, strengthened `TransferResumeResponse::validate()`, and enforced validation across `ControlMessage::validate()`.
+- `meshdrop-storage`:
+  - Added positional `O(1)`-memory MAC-authenticated chunk index sidecar (`chunk_index.rs`, `MDCI v1`, `file_NNNN.chunks.idx`, `49 B`/entry) and removed inline per-chunk hash maps from `manifest.cbor` (`schema_version = 2`), raising practical manifest capacity to full `64 GiB` file / `256 GiB` transfer bounds.
+  - Made `CommitState::Verifying` and `CommitState::Committing` resumable with pre-commit `finalized_filename` intent and destination verification on crash recovery, preventing duplicate `name (1).ext` files across multi-file crashes.
+  - Added `QuotaCoordinator` + `PendingQuotaGuard` atomic staging quota reservation prior to approval (`preflight_and_reserve_offer`, `create_transfer_session_with_reservation`) to eliminate concurrent acceptance TOCTOU races.
+  - Added UTF-8/dot/space-safe `255`-byte clamping in `collision_candidate_name()`, ancestor dangling-symlink/reparse validation in `open_or_create_verified_root_dir()`, handle-pinned `Arc<Dir>` operations in `SenderStateStore`, `.part` & `.chunks.idx` missing/corrupt quarantine checks in `open_for_resume()`, and `total_verified_chunks` in `DurableProgressSnapshot`.
+- `meshdrop-transport`:
+  - Implemented two-stage sender cancellation/pause (`stop_reading` -> control flush & bounded `2s` ack -> `QUIC_RESET_CANCELLED = 0x4D44_4358` / `QUIC_RESET_PAUSED = 0x4D44_505A`), deterministic cleanup/join of background stream tasks, and deferred atomic destination promotion exclusively to `StorageActorCmd::FinalizeTransfer` (`TransferComplete`).
+  - Separated `last_payload_progress` / `last_sender_progress` inactivity tracking from `Ping`/`Pong` control liveness packets.
+  - Isolated `max_pending_approvals` (`8`) from `max_active_transfers` (`4`) acquired strictly after approval succeeds.
+  - Added global `ChunkBufferBudget` / `BufferLease` / `BudgetedChunkBuf` (`32 MiB` default cap, `4 KiB` quantum) across concurrent streams and actor queues, plus bounded `quinn` transport windows (`4 MiB` stream, `16 MiB` connection/send, `8` uni / `4` bidi streams).
+  - Fixed transfer-cumulative monotonic `verified_chunks` and `0`-byte empty file `completed_files` accounting across both sender and receiver progress events.
+- Benchmarks, Verification & ADRs:
+  - Updated `phase2_benchmark.rs` to collect `n = 10` samples across matrix, concurrent scaling, and resume latency tests and re-ran `--release` benchmarks (`docs/PERFORMANCE.md`).
+  - Resolved ephemeral-port reuse / Windows ICMP `WSAECONNRESET` test race in `quic_integration::connection_to_unreachable_port_times_out_cleanly` and verified **10 consecutive runs** of `cargo test --workspace --all-targets` (`90/90` passed per run, `0` failed, `0` ignored).
+  - Authored `ADR-0008` defining Phase 3 SPKI-anchored `DeviceId`, persistent keystore boundaries, and dynamic `TrustStore` architecture (design only; Phase 3 not started).
+
 ### Added / Implemented (Phase 2 — 2026-11-28)
 - `meshdrop-core`: Added `ProtocolVersion::V1_1`, `PeerCapabilities::phase2_default()`, `FileId`, `ChunkGeometry`, `ChunkBitmap` (`O(1)` missing-chunk iteration, padding validation, `1 MiB` bound), `FileResumeState`, `FileResumeStatus`, `TransferResourceLimits`, `ProgressMetrics`, `validate_flat_filename()`, `canonical_file_entries()`, and `serde_bytes_compact`.
 - `meshdrop-protocol`: Added Phase 2 resume/progress/pause/cancel/complete/failure control messages (`DEFAULT_MAX_FRAME_SIZE = 2 MiB`) and binary unidirectional data-plane framing (`MDF1` 64-byte `FileStreamHeader`, `MDC1` 76-byte `ChunkFrameHeader`, `MDE1` 32-byte `StreamTrailer`) with pre-allocation bounds checking.

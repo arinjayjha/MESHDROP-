@@ -4,8 +4,10 @@ use std::collections::HashSet;
 
 use meshdrop_core::{
     canonical_file_entries, canonical_offer_digest, validate_chunk_size, ChunkBitmap, DeviceId,
-    DeviceInfo, FileId, FileMetadata, FileResumeState, NegotiatedCapabilities, PeerCapabilities,
-    ProtocolVersion, TransferId, DEFAULT_CHUNK_SIZE_BYTES, MAX_MANIFEST_SIZE_BYTES,
+    DeviceInfo, FileId, FileMetadata, FileResumeState, FileResumeStatus, NegotiatedCapabilities,
+    PeerCapabilities, ProtocolVersion, TransferId, DEFAULT_CHUNK_SIZE_BYTES,
+    DEFAULT_MAX_FILE_SIZE_BYTES, DEFAULT_MAX_TOTAL_TRANSFER_BYTES, MAX_MANIFEST_SIZE_BYTES,
+    MAX_SUPPORTED_CHUNK_SIZE_BYTES, MIN_SUPPORTED_CHUNK_SIZE_BYTES,
 };
 use serde::{Deserialize, Serialize};
 
@@ -90,9 +92,9 @@ impl ControlMessage {
             Self::TransferOffer(msg) => msg.validate(),
             Self::TransferAccept(msg) => msg.validate(),
             Self::TransferReject(msg) => msg.validate(),
-            Self::TransferResumeRequest(_) => Ok(()),
+            Self::TransferResumeRequest(msg) => msg.validate(),
             Self::TransferResumeResponse(msg) => msg.validate(),
-            Self::TransferProgress(_) => Ok(()),
+            Self::TransferProgress(msg) => msg.validate(),
             Self::TransferPause(msg) => msg.validate(),
             Self::TransferCancel(msg) => msg.validate(),
             Self::TransferComplete(msg) => msg.validate(),
@@ -285,6 +287,42 @@ pub struct TransferResumeRequest {
     pub protocol_version: ProtocolVersion,
 }
 
+impl TransferResumeRequest {
+    /// Validates semantic invariants on a resume request before storage lookup.
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError::InvalidMessage`] if `protocol_version` is incompatible with
+    /// Phase 2 resume semantics or identifiers are degenerate zero placeholders.
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if !self
+            .protocol_version
+            .is_compatible_with(ProtocolVersion::CURRENT)
+            || self.protocol_version < ProtocolVersion::V1_1
+        {
+            return Err(ProtocolError::InvalidMessage(format!(
+                "TransferResumeRequest protocol_version {} does not support Phase 2 resume",
+                self.protocol_version
+            )));
+        }
+        if self.transfer_id.as_bytes().iter().all(|&b| b == 0) {
+            return Err(ProtocolError::InvalidMessage(
+                "TransferResumeRequest transfer_id must be non-zero".to_string(),
+            ));
+        }
+        if self.sender_device_id.as_bytes().iter().all(|&b| b == 0) {
+            return Err(ProtocolError::InvalidMessage(
+                "TransferResumeRequest sender_device_id must be non-zero".to_string(),
+            ));
+        }
+        if self.canonical_offer_digest.iter().all(|&b| b == 0) {
+            return Err(ProtocolError::InvalidMessage(
+                "TransferResumeRequest canonical_offer_digest must be non-zero".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Receiver response to [`TransferResumeRequest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferResumeResponse {
@@ -329,7 +367,15 @@ impl TransferResumeResponse {
             }
             let mut seen_ids = HashSet::with_capacity(self.files.len());
             let mut total_bitmap_bytes: usize = 0;
+            let mut total_verified_bytes: u64 = 0;
+            let file_count = self.files.len();
             for file in &self.files {
+                if (file.file_id.as_u32() as usize) >= file_count {
+                    return Err(ProtocolError::InvalidMessage(format!(
+                        "TransferResumeResponse file_id {} out of range for {file_count} files",
+                        file.file_id
+                    )));
+                }
                 if !seen_ids.insert(file.file_id) {
                     return Err(ProtocolError::InvalidMessage(format!(
                         "duplicate file_id {} in TransferResumeResponse",
@@ -346,7 +392,63 @@ impl TransferResumeResponse {
                         "aggregate resume bitmap size {total_bitmap_bytes} exceeds maximum {MAX_MANIFEST_SIZE_BYTES}"
                     )));
                 }
-                let _ = ChunkBitmap::from_bytes(file.chunk_count, file.verified_bitmap.clone())?;
+                let bm = ChunkBitmap::from_bytes(file.chunk_count, file.verified_bitmap.clone())?;
+                let verified_count = bm.verified_count();
+                let max_bytes_for_chunks = verified_count.saturating_mul(u64::from(chunk_size));
+                if file.verified_bytes > DEFAULT_MAX_FILE_SIZE_BYTES
+                    || file.verified_bytes > max_bytes_for_chunks
+                {
+                    return Err(ProtocolError::InvalidMessage(format!(
+                        "TransferResumeResponse file {} verified_bytes {} exceeds bounds (max {max_bytes_for_chunks})",
+                        file.file_id, file.verified_bytes
+                    )));
+                }
+                if (verified_count == 0 && file.verified_bytes != 0)
+                    || (verified_count > 0 && file.verified_bytes == 0)
+                {
+                    return Err(ProtocolError::InvalidMessage(format!(
+                        "TransferResumeResponse file {} verified_bytes ({}) disagrees with verified chunk count ({verified_count})",
+                        file.file_id, file.verified_bytes
+                    )));
+                }
+                match file.status {
+                    FileResumeStatus::Pending => {
+                        if verified_count != 0 || file.verified_bytes != 0 {
+                            return Err(ProtocolError::InvalidMessage(format!(
+                                "Pending file {} must have 0 verified chunks/bytes",
+                                file.file_id
+                            )));
+                        }
+                    }
+                    FileResumeStatus::Partial => {
+                        if verified_count == 0 || file.verified_bytes == 0 {
+                            return Err(ProtocolError::InvalidMessage(format!(
+                                "Partial file {} must have >0 verified chunks/bytes",
+                                file.file_id
+                            )));
+                        }
+                    }
+                    FileResumeStatus::Completed => {
+                        if verified_count != file.chunk_count {
+                            return Err(ProtocolError::InvalidMessage(format!(
+                                "Completed file {} has {verified_count}/{} chunks verified",
+                                file.file_id, file.chunk_count
+                            )));
+                        }
+                    }
+                }
+                total_verified_bytes = total_verified_bytes
+                    .checked_add(file.verified_bytes)
+                    .ok_or_else(|| {
+                        ProtocolError::InvalidMessage(
+                            "TransferResumeResponse verified byte sum overflows".to_string(),
+                        )
+                    })?;
+                if total_verified_bytes > DEFAULT_MAX_TOTAL_TRANSFER_BYTES {
+                    return Err(ProtocolError::InvalidMessage(format!(
+                        "TransferResumeResponse total_verified_bytes {total_verified_bytes} exceeds limit"
+                    )));
+                }
             }
         } else {
             if self.chunk_size_bytes.is_some() || !self.files.is_empty() {
@@ -373,6 +475,76 @@ pub struct TransferProgress {
     pub verified_bytes: u64,
     /// Aggregate durably verified bytes across all files in this transfer.
     pub total_transfer_verified_bytes: u64,
+}
+
+impl TransferProgress {
+    /// Validates semantic progress bounds and file/chunk/byte consistency.
+    ///
+    /// # Errors
+    /// Returns [`ProtocolError::InvalidMessage`] if `file_id` exceeds offer file caps,
+    /// bytes exceed limits or contradict `verified_chunks`, or per-file exceeds transfer total.
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if (self.file_id.as_u32() as usize) >= MAX_FILES_PER_OFFER {
+            return Err(ProtocolError::InvalidMessage(format!(
+                "TransferProgress file_id {} exceeds MAX_FILES_PER_OFFER ({MAX_FILES_PER_OFFER})",
+                self.file_id
+            )));
+        }
+        if self.verified_bytes > DEFAULT_MAX_FILE_SIZE_BYTES {
+            return Err(ProtocolError::InvalidMessage(format!(
+                "TransferProgress verified_bytes {} exceeds maximum file size",
+                self.verified_bytes
+            )));
+        }
+        if self.total_transfer_verified_bytes > DEFAULT_MAX_TOTAL_TRANSFER_BYTES {
+            return Err(ProtocolError::InvalidMessage(format!(
+                "TransferProgress total_transfer_verified_bytes {} exceeds maximum transfer size",
+                self.total_transfer_verified_bytes
+            )));
+        }
+        if self.verified_bytes > self.total_transfer_verified_bytes {
+            return Err(ProtocolError::InvalidMessage(format!(
+                "TransferProgress file verified_bytes ({}) exceeds total_transfer_verified_bytes ({})",
+                self.verified_bytes, self.total_transfer_verified_bytes
+            )));
+        }
+        if (self.verified_chunks > 0 && self.verified_bytes == 0)
+            || (self.verified_chunks == 0 && self.verified_bytes > 0)
+        {
+            return Err(ProtocolError::InvalidMessage(format!(
+                "TransferProgress chunk/byte zero mismatch: chunks={}, bytes={}",
+                self.verified_chunks, self.verified_bytes
+            )));
+        }
+        let max_chunks =
+            DEFAULT_MAX_FILE_SIZE_BYTES.div_ceil(u64::from(MIN_SUPPORTED_CHUNK_SIZE_BYTES));
+        if self.verified_chunks > max_chunks {
+            return Err(ProtocolError::InvalidMessage(format!(
+                "TransferProgress verified_chunks {} exceeds maximum {max_chunks}",
+                self.verified_chunks
+            )));
+        }
+        let max_possible_bytes = self
+            .verified_chunks
+            .saturating_mul(u64::from(MAX_SUPPORTED_CHUNK_SIZE_BYTES));
+        if self.verified_bytes > max_possible_bytes {
+            return Err(ProtocolError::InvalidMessage(format!(
+                "TransferProgress verified_bytes ({}) exceeds upper bound {max_possible_bytes} for {} chunks",
+                self.verified_bytes, self.verified_chunks
+            )));
+        }
+        if self.verified_chunks > 1 {
+            let min_full_chunks_bytes = (self.verified_chunks - 1)
+                .saturating_mul(u64::from(MIN_SUPPORTED_CHUNK_SIZE_BYTES));
+            if self.verified_bytes <= min_full_chunks_bytes {
+                return Err(ProtocolError::InvalidMessage(format!(
+                    "TransferProgress verified_bytes ({}) too small for {} chunks",
+                    self.verified_bytes, self.verified_chunks
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Notification requesting clean pause while preserving durable partial staging state.

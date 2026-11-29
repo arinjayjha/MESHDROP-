@@ -14,7 +14,10 @@ pub use cert::{
     generate_self_signed_pem, load_pem_bytes, load_pem_files, write_pem_files, CertificateBundle,
 };
 pub use error::TransportError;
-pub use session::{AdmissionController, SessionGuard, SessionLimits, ShutdownSignal};
+pub use session::{
+    AdmissionController, BufferLease, ChunkBufferBudget, SessionGuard, SessionLimits,
+    ShutdownSignal, DEFAULT_MAX_PENDING_APPROVALS,
+};
 pub use tls::{build_client_config, build_server_config, MESHDROP_ALPN};
 pub use transfer::{
     LocalControlCommand, ReceiverTransferOutcome, SenderTransferOutcome, SenderTransferStatus,

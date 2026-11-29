@@ -285,3 +285,48 @@ Phase 2 — Production-Grade File Transfer Engine
 
 ### 10. Next Objective
 - **Phase 3 — Secure Device Pairing** (awaiting explicit user approval before starting).
+
+---
+
+## Session 6 — 2026-11-29 (Phase 2.1: Production Stabilization & Reliability Hardening)
+
+### 1. Date
+2026-11-29
+
+### 2. Phase
+Phase 2.1 — Production Stabilization & Reliability Hardening
+
+### 3. Issues Resolved
+- **P0 — Sender Cancellation vs. QUIC Stream Reset Race (`meshdrop-transport/src/transfer.rs`):** Separated local read halt (`stop_reading`) from QUIC stream reset (`reset_streams`) with dedicated `QUIC_RESET_CANCELLED` (`0x4D44_4358`) / `QUIC_RESET_PAUSED` (`0x4D44_505A`) codes, ordered control-before-reset flushing with bounded `CONTROL_ACK_TIMEOUT` (`2s`), receiver cancellation-probe precedence over generic `Paused` fallback, and deferred atomic destination file promotion to `FinalizeTransfer` so cancelled single- or multi-file transfers never leave finalized destination files stranded.
+- **P0 — Multi-File Crash Recovery During `finalize_transfer()` (`meshdrop-storage/src/{manifest.rs, engine.rs}`):** Made `CommitState::Verifying` and `CommitState::Committing` resumable in `open_for_resume()`, persisted pre-commit `finalized_filename` intent in `manifest.cbor` (`schema_version = 2`), and verified destination presence/digest before skipping `Finalized` entries to eliminate duplicate `file (1).ext` artifacts after multi-file crashes.
+- **P0 — `Ping`/`Pong` Bypassing `transfer_inactivity_timeout` (`transfer.rs`):** Decoupled `last_payload_progress` / `last_sender_progress` from `Ping`/`Pong` control traffic so only validated chunk frames and durable storage/ack progress advance inactivity timers while `Ping`/`Pong` echoes remain live.
+- **P0 — `_transfer_permit` Acquired Before Approval (`transfer.rs`, `session.rs`):** Added isolated `max_pending_approvals = 8` (`try_acquire_pending_approval()`) acquired ahead of `approve()` and deferred `_transfer_permit` acquisition until after approval acceptance so stalled pending approvals never starve approved active transfers.
+- **P1 — Global Chunk-Buffer Budget & QUIC Flow-Control Bounds (`session.rs`, `tls.rs`, `transport.rs`, `transfer.rs`):** Implemented shared RAII `ChunkBufferBudget` / `BufferLease` / `BudgetedChunkBuf` (`MAX_BUFFERED_CHUNK_MEMORY = 32 MiB`, `4 KiB` quantum) spanning sender buffers, receiver buffers, and storage queues, plus explicit `quinn::TransportConfig` windows (`4 MiB` stream, `16 MiB` receive/send windows, `8` uni / `4` bidi streams).
+- **P1 — Manifest Capacity Scalability (`chunk_index.rs`, `manifest.rs`, `engine.rs`):** Replaced inline per-chunk hash maps in `manifest.cbor` with `MDCI v1` positional fixed-record `.chunks.idx` sidecars (`16 B` header + `49 B` MAC-authenticated entries per chunk), raising manifest capacity to full `64 GiB` file / `256 GiB` transfer limits in `O(1)` memory.
+- **P1 — Staging Quota TOCTOU Race (`engine.rs`):** Added `QuotaCoordinator` + `PendingQuotaGuard` reserving worst-case byte budgets before `approve()`.
+- **P1 — Control Validation & Background Task Cleanup (`messages.rs`, `transfer.rs`):** Implemented `.validate()` for `TransferResumeRequest` and `TransferProgress` and ensured background stream tasks are explicitly stopped/joined on early errors.
+- **P2 — Progress Accounting & Filesystem Polish (`core`, `storage`, `transport`):** Fixed transfer-cumulative monotonic `verified_chunks` and `0`-byte file completion counts across sender & receiver `TransferProgressEvent`s (including final `TransferComplete` local progress emission), enforced `MAX_FILENAME_SEGMENT_BYTES = 255` and UTF-8-safe collision candidate clamping, added dangling-symlink ancestor checks, pinned `SenderStateStore` root directory handles via `Arc<Dir>`, and verified missing `.part` / corrupt `.chunks.idx` quarantine behavior.
+- **Phase 3 Identity ADR & Test/Benchmark Reliability:** Authored `ADR-0008` (SPKI `DeviceId`, keystore boundaries, dynamic `TrustStore`, storage migration impact), fixed Windows UDP ephemeral-port/ICMP race in `quic_integration::connection_to_unreachable_port_times_out_cleanly`, updated `phase2_benchmark.rs` (`n = 10` per metric), ran release benchmarks, and completed 10 consecutive full-workspace test runs.
+
+### 4. Files Created or Modified
+- Created:
+  - `rust/crates/meshdrop-storage/src/chunk_index.rs`
+  - `docs/decisions/ADR-0008-phase3-identity-spki-and-dynamic-trust-store.md`
+- Modified:
+  - `rust/Cargo.lock` (`meshdrop-transport` dev-dependency edge on existing workspace `ciborium`)
+  - `rust/crates/meshdrop-core/src/{lib.rs, types.rs}`
+  - `rust/crates/meshdrop-protocol/src/{lib.rs, messages.rs}`
+  - `rust/crates/meshdrop-storage/{src/{lib.rs, manifest.rs, fs_safety.rs, sender_state.rs, engine.rs}, tests/storage_tests.rs}`
+  - `rust/crates/meshdrop-transport/{Cargo.toml, src/{lib.rs, tls.rs, session.rs, transport.rs, transfer.rs}, tests/{quic_integration.rs, transfer_integration.rs}, examples/phase2_benchmark.rs}`
+  - `rust/crates/meshdrop-cli/src/main.rs`
+  - `README.md`, `docs/{README.md, ARCHITECTURE.md, SYSTEM_DESIGN.md, PROTOCOL.md, SECURITY.md, THREAT_MODEL.md, TESTING.md, PERFORMANCE.md, ROADMAP.md, CHANGELOG.md, DEVELOPMENT_LOG.md}`, `docs/decisions/ADR-0007-phase2-transfer-engine-storage-and-concurrency.md`
+
+### 5. Verification Results (Post-Final-Code-Edit)
+- `cargo fmt --all -- --check`: **PASS**
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings`: **PASS (0 warnings)**
+- `cargo build --workspace --release`: **PASS** (`37.85s`)
+- `cargo test --workspace --all-targets` (**10 consecutive runs**, `CARGO_INCREMENTAL=0`): **10/10 PASS — `90/90` passed per run (`900/900` total), `0` failed, `0` ignored** (Run 1: `53.72s`; Runs 2–10: `41.43s–46.05s`)
+- Release benchmarks (`cargo run --release -p meshdrop-transport --example phase2_benchmark -- all`, `n = 10`): `100 MB @ 256 KiB` median `78.23 MB/s` (`p95 1409.99 ms`), `1024 MB @ 256 KiB` median `78.53 MB/s` (`p95 13759.54 ms`), `1024 MB @ 1024 KiB` median `81.92 MB/s` (`p95 12881.93 ms`), `resume(100 MB @ 256 KiB)` `pause_flush` median `16.77 ms` (`p95 23.50 ms`), `resume_total` median `1140.14 ms` (`p95 1278.20 ms`, `70.51 MB/s` remaining).
+
+### 6. Next Objective
+- **Phase 3 — Secure Device Pairing** (awaiting explicit user approval before starting; design frozen in `ADR-0008`).

@@ -15,7 +15,7 @@ use std::time::Duration;
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
 use fs4::FileExt;
-use meshdrop_core::{validate_flat_filename, TransferId};
+use meshdrop_core::{validate_flat_filename, TransferId, MAX_FILENAME_SEGMENT_BYTES};
 
 use crate::StorageError;
 
@@ -46,11 +46,7 @@ impl VerifiedDestination {
     /// Returns [`StorageError::UnsafePath`] if `root_path` or `.meshdrop-staging` is
     /// a symlink, NTFS junction, or reparse point, or [`StorageError::Io`] on OS errors.
     pub fn open_or_create(root_path: &Path) -> Result<Self, StorageError> {
-        if !root_path.exists() {
-            fs::create_dir_all(root_path)?;
-        }
-
-        let dest_dir = open_verified_root_dir(root_path)?;
+        let dest_dir = open_or_create_verified_root_dir(root_path)?;
         ensure_child_dir_safe(&dest_dir, STAGING_DIR_NAME)?;
         let staging_root = open_verified_child_dir(&dest_dir, STAGING_DIR_NAME)?;
 
@@ -290,22 +286,126 @@ pub fn finalize_non_colliding(
     )))
 }
 
-/// Computes `"file.txt"` -> `"file (1).txt"`, `".gitignore"` -> `".gitignore (1)"`, etc.
+/// Computes `"file.txt"` -> `"file (1).txt"`, `".gitignore"` -> `".gitignore (1)"`, etc.,
+/// clamping output length to [`MAX_FILENAME_SEGMENT_BYTES`] (`255` UTF-8 bytes) so collision
+/// names never overflow filesystem filename limits.
 #[must_use]
 pub fn collision_candidate_name(desired: &str, attempt: usize) -> String {
     if attempt == 0 {
-        return desired.to_string();
+        return truncate_utf8_segment(desired, MAX_FILENAME_SEGMENT_BYTES).to_string();
     }
+    let suffix = format!(" ({attempt})");
     if let Some((stem, ext)) = desired.rsplit_once('.') {
         if !stem.is_empty() {
-            return format!("{stem} ({attempt}).{ext}");
+            let dot_ext_len = 1 + ext.len();
+            let reserved = suffix.len().saturating_add(dot_ext_len);
+            if reserved < MAX_FILENAME_SEGMENT_BYTES {
+                let max_stem = MAX_FILENAME_SEGMENT_BYTES - reserved;
+                let truncated_stem = trim_truncated_segment(stem, max_stem);
+                if !truncated_stem.is_empty() {
+                    return format!("{truncated_stem}{suffix}.{ext}");
+                }
+            }
         }
     }
-    format!("{desired} ({attempt})")
+    let max_base = MAX_FILENAME_SEGMENT_BYTES.saturating_sub(suffix.len());
+    let truncated_base = trim_truncated_segment(desired, max_base);
+    format!("{truncated_base}{suffix}")
+}
+
+fn truncate_utf8_segment(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn trim_truncated_segment(s: &str, max_bytes: usize) -> &str {
+    truncate_utf8_segment(s, max_bytes).trim_end_matches([' ', '.'])
+}
+
+/// Picks the first non-colliding candidate filename currently absent from `dest_dir`.
+pub(crate) fn find_first_available_candidate(
+    dest_dir: &Dir,
+    desired_filename: &str,
+) -> Result<String, StorageError> {
+    validate_flat_filename(desired_filename)?;
+    for attempt in 0..MAX_COLLISION_ATTEMPTS {
+        let candidate = collision_candidate_name(desired_filename, attempt);
+        if dest_dir.exists(&candidate) {
+            verify_child_not_reparse_or_symlink(dest_dir, &candidate)?;
+            continue;
+        }
+        return Ok(candidate);
+    }
+    Err(StorageError::CommitFailed(format!(
+        "exceeded {MAX_COLLISION_ATTEMPTS} collision resolution attempts for '{desired_filename}'"
+    )))
+}
+
+/// Rejects dangling/existing symlinks or reparse points on ancestors before creating `root_path`,
+/// then opens an un-followed capability handle [`Dir`].
+pub(crate) fn open_or_create_verified_root_dir(root_path: &Path) -> Result<Dir, StorageError> {
+    match fs::symlink_metadata(root_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(StorageError::UnsafePath(format!(
+                    "destination root '{}' must not be a symbolic link",
+                    root_path.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            verify_existing_ancestors_not_reparse(root_path)?;
+            fs::create_dir_all(root_path)?;
+        }
+        Err(err) => return Err(StorageError::Io(err)),
+    }
+    open_verified_root_dir(root_path)
+}
+
+fn verify_existing_ancestors_not_reparse(path: &Path) -> Result<(), StorageError> {
+    let mut cur = path.parent();
+    while let Some(ancestor) = cur {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(StorageError::UnsafePath(format!(
+                        "parent directory '{}' must not be a symbolic link",
+                        ancestor.display()
+                    )));
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+                    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                        return Err(StorageError::UnsafePath(format!(
+                            "parent directory '{}' is a Windows reparse point or junction",
+                            ancestor.display()
+                        )));
+                    }
+                }
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                cur = ancestor.parent();
+            }
+            Err(err) => return Err(StorageError::Io(err)),
+        }
+    }
+    Ok(())
 }
 
 /// Opens `root_path` and verifies it is a real directory, not a symlink or NTFS junction/reparse point.
-fn open_verified_root_dir(root_path: &Path) -> Result<Dir, StorageError> {
+pub(crate) fn open_verified_root_dir(root_path: &Path) -> Result<Dir, StorageError> {
     let meta = fs::symlink_metadata(root_path)?;
     if meta.file_type().is_symlink() {
         return Err(StorageError::UnsafePath(format!(

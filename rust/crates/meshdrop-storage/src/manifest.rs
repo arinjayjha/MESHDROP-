@@ -1,11 +1,12 @@
 //! Durable, BLAKE3-authenticated transfer manifest schema and serialization.
 
-use std::collections::BTreeMap;
+use std::fmt;
 
 use meshdrop_core::{
     canonical_file_entries, canonical_offer_digest, validate_chunk_size, validate_flat_filename,
     ChunkBitmap, ChunkGeometry, DeviceId, FileId, FileMetadata, ProtocolVersion, TransferId,
-    MAX_FILES_PER_OFFER, MAX_MANIFEST_SIZE_BYTES,
+    DEFAULT_MAX_FILE_SIZE_BYTES, DEFAULT_MAX_TOTAL_TRANSFER_BYTES, MAX_FILES_PER_OFFER,
+    MAX_MANIFEST_SIZE_BYTES,
 };
 use serde::{Deserialize, Serialize};
 
@@ -49,10 +50,19 @@ pub enum CommitState {
 }
 
 impl CommitState {
-    /// Returns `true` when the transfer can safely resume missing chunks from staging.
+    /// Returns `true` when the transfer can safely inspect/recover staged or committing state.
     #[must_use]
     pub const fn is_resumable(&self) -> bool {
-        matches!(self, Self::Active | Self::Paused)
+        matches!(
+            self,
+            Self::Active | Self::Paused | Self::Verifying | Self::Committing
+        )
+    }
+}
+
+impl fmt::Display for CommitState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
     }
 }
 
@@ -80,7 +90,9 @@ pub struct FileManifestEntry {
     pub mime_type: Option<String>,
     /// Internal staging filename decoupled from untrusted sender names (`file_NNNN.part.meshdrop.tmp`).
     pub staging_filename: String,
-    /// Actual non-colliding filename written in destination directory once [`FileCommitStatus::Finalized`].
+    /// Positional chunk hash index sidecar filename (`file_NNNN.chunks.idx`).
+    pub chunk_index_filename: String,
+    /// Actual or committed-intent non-colliding filename inside destination directory.
     pub finalized_filename: Option<String>,
     /// Exact declared length of the file in bytes.
     pub size_bytes: u64,
@@ -94,12 +106,6 @@ pub struct FileManifestEntry {
         deserialize_with = "meshdrop_core::serde_bytes_compact::deserialize_vec"
     )]
     pub verified_bitmap: Vec<u8>,
-    /// Verified per-chunk BLAKE3 digests keyed by `chunk_index` for restart recovery revalidation.
-    #[serde(
-        serialize_with = "meshdrop_core::serde_bytes_compact::serialize_hash_map",
-        deserialize_with = "meshdrop_core::serde_bytes_compact::deserialize_hash_map"
-    )]
-    pub verified_chunk_hashes: BTreeMap<u64, [u8; 32]>,
     /// Current durable file commit status.
     pub status: FileCommitStatus,
 }
@@ -109,6 +115,12 @@ impl FileManifestEntry {
     #[must_use]
     pub fn expected_staging_filename(file_id: FileId) -> String {
         format!("file_{:04}.part.meshdrop.tmp", file_id.as_u32())
+    }
+
+    /// Deterministic chunk hash index sidecar filename bound solely to `file_id`.
+    #[must_use]
+    pub fn expected_chunk_index_filename(file_id: FileId) -> String {
+        format!("file_{:04}.chunks.idx", file_id.as_u32())
     }
 
     /// Reconstructs and validates [`ChunkGeometry`] for `chunk_size_bytes`.
@@ -214,12 +226,14 @@ impl TransferManifest {
                 sanitized_filename: entry.metadata.relative_path,
                 mime_type: entry.metadata.mime_type,
                 staging_filename: FileManifestEntry::expected_staging_filename(entry.file_id),
+                chunk_index_filename: FileManifestEntry::expected_chunk_index_filename(
+                    entry.file_id,
+                ),
                 finalized_filename: None,
                 size_bytes: entry.metadata.size_bytes,
                 expected_whole_blake3: whole_hash,
                 chunk_count: geom.chunk_count(),
                 verified_bitmap: bitmap.into_bytes(),
-                verified_chunk_hashes: BTreeMap::new(),
                 status: FileCommitStatus::Pending,
             });
         }
@@ -290,6 +304,19 @@ impl TransferManifest {
                     entry.staging_filename
                 )));
             }
+            let expected_idx = FileManifestEntry::expected_chunk_index_filename(entry.file_id);
+            if entry.chunk_index_filename != expected_idx {
+                return Err(StorageError::ManifestCorrupt(format!(
+                    "unexpected chunk_index_filename '{}' (expected '{expected_idx}')",
+                    entry.chunk_index_filename
+                )));
+            }
+            if entry.size_bytes > DEFAULT_MAX_FILE_SIZE_BYTES {
+                return Err(StorageError::ManifestCorrupt(format!(
+                    "file '{}' size {} exceeds MAX_FILE_SIZE_BYTES ({DEFAULT_MAX_FILE_SIZE_BYTES})",
+                    entry.sanitized_filename, entry.size_bytes
+                )));
+            }
 
             let geom = entry
                 .geometry(self.chunk_size_bytes)
@@ -303,32 +330,18 @@ impl TransferManifest {
                 )));
             }
 
-            let bitmap = entry
+            let _bitmap = entry
                 .bitmap()
                 .map_err(|e| StorageError::ManifestCorrupt(e.to_string()))?;
-            if bitmap.verified_count() as usize != entry.verified_chunk_hashes.len() {
-                return Err(StorageError::ManifestCorrupt(format!(
-                    "verified_bitmap count ({}) disagrees with verified_chunk_hashes count ({}) for file {}",
-                    bitmap.verified_count(),
-                    entry.verified_chunk_hashes.len(),
-                    entry.file_id
-                )));
-            }
-            for &chunk_idx in entry.verified_chunk_hashes.keys() {
-                let set = bitmap
-                    .get(chunk_idx)
-                    .map_err(|e| StorageError::ManifestCorrupt(e.to_string()))?;
-                if !set {
-                    return Err(StorageError::ManifestCorrupt(format!(
-                        "hash present for unverified chunk {chunk_idx} in file {}",
-                        entry.file_id
-                    )));
-                }
-            }
 
             computed_total = computed_total
                 .checked_add(entry.size_bytes)
                 .ok_or_else(|| StorageError::ManifestCorrupt("total size overflows u64".into()))?;
+            if computed_total > DEFAULT_MAX_TOTAL_TRANSFER_BYTES {
+                return Err(StorageError::ManifestCorrupt(format!(
+                    "aggregate manifest size {computed_total} exceeds MAX_TOTAL_TRANSFER_BYTES ({DEFAULT_MAX_TOTAL_TRANSFER_BYTES})"
+                )));
+            }
             offer_metas.push(FileMetadata {
                 relative_path: entry.sanitized_filename.clone(),
                 size_bytes: entry.size_bytes,

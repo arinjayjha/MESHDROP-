@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,7 @@ use meshdrop_core::{
     validate_flat_filename, ChunkBitmap, ChunkGeometry, CoreError, DeviceId, DeviceInfo, FileId,
     FileResumeState, FileResumeStatus, NegotiatedCapabilities, PeerCapabilities, ProgressMetrics,
     ProtocolFeature, ProtocolVersion, Transfer, TransferId, TransferRole, DEFAULT_CHUNK_SIZE_BYTES,
-    MAX_CONCURRENT_DATA_STREAMS,
+    MAX_BUFFERED_CHUNK_MEMORY, MAX_CONCURRENT_DATA_STREAMS,
 };
 use meshdrop_protocol::{
     read_stream_frame_into, write_chunk_frame, ChunkFrameHeader, ClientHello, ControlMessage,
@@ -24,15 +25,28 @@ use meshdrop_protocol::{
 };
 use meshdrop_storage::{
     hash_source_file_streaming, now_unix_ms, prepare_sender_files, verify_sender_sources_unchanged,
-    DurableProgressSnapshot, FinalizedFileInfo, PreparedSourceFile, ResumeInspection,
-    SenderStateStore, SenderTransferRecord, StorageError, StorageManager, TransferStorageSession,
+    DurableProgressSnapshot, FinalizedFileInfo, PendingQuotaGuard, PreparedSourceFile,
+    ResumeInspection, SenderStateStore, SenderTransferRecord, StorageError, StorageManager,
+    TransferStorageSession,
 };
 use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tracing::info;
 
-use crate::session::{AdmissionController, SessionLimits, ShutdownSignal};
+use crate::session::{
+    AdmissionController, BudgetedChunkBuf, ChunkBufferBudget, SessionLimits, ShutdownSignal,
+};
 use crate::TransportError;
+
+/// Distinct QUIC `RESET_STREAM` application code used only for explicit transfer cancellation
+/// after control-plane cancellation has been issued.
+const QUIC_RESET_CANCELLED: u32 = 0x4D44_4358;
+
+/// Distinct QUIC `RESET_STREAM` application code used only for explicit pause shutdown.
+const QUIC_RESET_PAUSED: u32 = 0x4D44_505A;
+
+/// Bounded wait for peer acknowledgment of `TransferCancel` / `TransferPause` before resetting streams.
+const CONTROL_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Configuration governing sender-side Phase 2 file streaming, concurrency, and resume persistence.
 #[derive(Debug, Clone)]
@@ -45,6 +59,8 @@ pub struct TransferExecutionConfig {
     pub limits: SessionLimits,
     /// Optional directory where sender-side resume state (`<transfer_id>.sender.cbor`) is stored.
     pub sender_state_dir: Option<std::path::PathBuf>,
+    /// Optional shared global chunk-buffer budget; defaults to endpoint or 32 MiB budget when `None`.
+    pub buffer_budget: Option<Arc<ChunkBufferBudget>>,
 }
 
 impl Default for TransferExecutionConfig {
@@ -54,6 +70,7 @@ impl Default for TransferExecutionConfig {
             max_concurrent_streams: MAX_CONCURRENT_DATA_STREAMS,
             limits: SessionLimits::default(),
             sender_state_dir: None,
+            buffer_budget: None,
         }
     }
 }
@@ -896,7 +913,16 @@ async fn run_sender_data_phase(
         .max_concurrent_streams
         .clamp(1, MAX_CONCURRENT_DATA_STREAMS);
     let stream_sem = Arc::new(Semaphore::new(max_streams));
-    let cancel_signal = ShutdownSignal::new();
+    let buffer_budget = config
+        .buffer_budget
+        .clone()
+        .unwrap_or_else(|| Arc::new(ChunkBufferBudget::new(MAX_BUFFERED_CHUNK_MEMORY)));
+
+    // Two-stage cancellation separates halting disk reads (`stop_reading`) from QUIC RESET_STREAM
+    // (`reset_streams`) so TransferCancel/TransferPause frames reach the receiver before data-stream reset.
+    let stop_reading = ShutdownSignal::new();
+    let reset_streams = ShutdownSignal::new();
+    let reset_code = Arc::new(AtomicU32::new(0));
 
     let total_chunks: u64 = files_with_bitmaps
         .iter()
@@ -906,6 +932,8 @@ async fn run_sender_data_phase(
     let mut initial_ack_chunks: u64 = 0;
     let mut initial_completed_files: u32 = 0;
     let mut file_lookup = HashMap::with_capacity(files_with_bitmaps.len());
+    let mut per_file_chunks: HashMap<FileId, u64> =
+        HashMap::with_capacity(files_with_bitmaps.len());
 
     for (file, bm, status) in &files_with_bitmaps {
         file_lookup.insert(
@@ -915,38 +943,47 @@ async fn run_sender_data_phase(
                 file.metadata.size_bytes,
             ),
         );
-        if *status == FileResumeStatus::Completed {
+        let file_chunks = if *status == FileResumeStatus::Completed {
             initial_completed_files += 1;
             initial_ack_bytes = initial_ack_bytes.saturating_add(file.metadata.size_bytes);
-            initial_ack_chunks = initial_ack_chunks.saturating_add(bm.chunk_count());
+            bm.chunk_count()
         } else {
             let geom = ChunkGeometry::new(file.metadata.size_bytes, chunk_size_bytes)?;
             initial_ack_bytes = initial_ack_bytes.saturating_add(bm.verified_bytes(&geom)?);
-            initial_ack_chunks = initial_ack_chunks.saturating_add(bm.verified_count());
-        }
+            bm.verified_count()
+        };
+        initial_ack_chunks = initial_ack_chunks.saturating_add(file_chunks);
+        per_file_chunks.insert(file.file_id, file_chunks);
     }
 
     let connection_clone = connection.clone();
-    let stream_cancel = cancel_signal.clone();
-    let files_for_send: Vec<(PreparedSourceFile, ChunkBitmap, FileResumeStatus)> =
-        files_with_bitmaps.clone();
-
-    // Channel surfacing any fatal sender-side disk/stream error from data streams to orchestrator.
+    let files_for_send = files_with_bitmaps.clone();
+    let (send_activity_tx, mut send_activity_rx) = mpsc::channel::<()>(64);
     let (stream_done_tx, mut stream_done_rx) = oneshot::channel::<Result<(), TransportError>>();
 
-    tokio::spawn(async move {
-        let res = stream_all_missing_files(
-            connection_clone,
-            transfer_id,
-            offer_digest,
-            chunk_size_bytes,
-            files_for_send,
-            stream_sem,
-            stream_cancel,
-        )
-        .await;
-        let _ = stream_done_tx.send(res);
-    });
+    let mut stream_task = Some(tokio::spawn({
+        let stop_c = stop_reading.clone();
+        let reset_c = reset_streams.clone();
+        let code_c = Arc::clone(&reset_code);
+        let budget_c = Arc::clone(&buffer_budget);
+        async move {
+            let res = stream_all_missing_files(
+                connection_clone,
+                transfer_id,
+                offer_digest,
+                chunk_size_bytes,
+                files_for_send,
+                stream_sem,
+                budget_c,
+                stop_c,
+                reset_c,
+                code_c,
+                send_activity_tx,
+            )
+            .await;
+            let _ = stream_done_tx.send(res);
+        }
+    }));
 
     let mut last_ack_bytes = initial_ack_bytes;
     let mut last_ack_chunks = initial_ack_chunks;
@@ -958,240 +995,283 @@ async fn run_sender_data_phase(
         .collect();
     let mut data_streams_finished = false;
     let mut data_stream_err: Option<TransportError> = None;
+    let idle_timeout = config
+        .limits
+        .transfer_inactivity_timeout
+        .max(config.limits.control_message_timeout);
+    let mut last_sender_progress = Instant::now();
 
-    let status = loop {
-        let idle_timeout = config.limits.transfer_inactivity_timeout;
-        tokio::select! {
-            cmd_opt = async {
-                match &mut local_cmd_rx {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending().await,
+    let status_res: Result<SenderTransferStatus, TransportError> = async {
+        loop {
+            let progress_deadline = tokio::time::sleep_until(tokio::time::Instant::from_std(
+                last_sender_progress + idle_timeout,
+            ));
+
+            tokio::select! {
+                cmd_opt = async {
+                    match &mut local_cmd_rx {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }, if local_cmd_rx.is_some() => {
+                    match cmd_opt {
+                        Some(LocalControlCommand::Pause(reason)) => {
+                            return ordered_sender_local_stop(
+                                false,
+                                reason,
+                                codec,
+                                &mut ctrl_send,
+                                &mut ctrl_recv,
+                                &mut transfer,
+                                transfer_id,
+                                total_files,
+                                total_size_bytes,
+                                &config.sender_state_dir,
+                                &stop_reading,
+                                &reset_streams,
+                                &reset_code,
+                                &mut stream_task,
+                                &mut last_ack_bytes,
+                                &mut last_ack_chunks,
+                                total_chunks,
+                            )
+                            .await;
+                        }
+                        Some(LocalControlCommand::Cancel(reason)) => {
+                            return ordered_sender_local_stop(
+                                true,
+                                reason,
+                                codec,
+                                &mut ctrl_send,
+                                &mut ctrl_recv,
+                                &mut transfer,
+                                transfer_id,
+                                total_files,
+                                total_size_bytes,
+                                &config.sender_state_dir,
+                                &stop_reading,
+                                &reset_streams,
+                                &reset_code,
+                                &mut stream_task,
+                                &mut last_ack_bytes,
+                                &mut last_ack_chunks,
+                                total_chunks,
+                            )
+                            .await;
+                        }
+                        None => {
+                            local_cmd_rx = None;
+                        }
+                    }
                 }
-            } => {
-                match cmd_opt {
-                    Some(LocalControlCommand::Pause(reason)) => {
-                        cancel_signal.cancel();
-                        let _ = codec.write_message(&mut ctrl_send, &ControlMessage::TransferPause(TransferPause {
-                            transfer_id,
-                            reason: reason.clone(),
-                        })).await;
-                        // Await receiver pause acknowledgment (or completion if all chunks beat pause)
-                        // so staging checkpoint & exclusive lock are committed/released before resume.
-                        let mut completed_msg: Option<TransferComplete> = None;
-                        let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                            while let Ok(msg) = codec.read_message(&mut ctrl_recv).await {
-                                match msg {
-                                    ControlMessage::TransferComplete(c) => {
-                                        completed_msg = Some(c);
-                                        break;
-                                    }
-                                    ControlMessage::TransferPause(_)
-                                    | ControlMessage::TransferCancel(_)
-                                    | ControlMessage::TransferFailure(_) => break,
-                                    _ => {}
+                done_res = &mut stream_done_rx, if !data_streams_finished => {
+                    data_streams_finished = true;
+                    last_sender_progress = Instant::now();
+                    if let Ok(Err(err)) = done_res {
+                        if matches!(err, TransportError::SourceFileChanged(_)) {
+                            let _ = transfer.fail(err.to_string(), false);
+                            cleanup_sender_record(&config.sender_state_dir, transfer_id);
+                            let fail_msg = ControlMessage::TransferFailure(TransferFailure {
+                                transfer_id,
+                                file_id: None,
+                                code: ProtocolErrorCode::InvalidMetadata,
+                                retryable: false,
+                                message: truncate_diagnostic(&err.to_string()),
+                            });
+                            send_terminal_control_message(codec, &mut ctrl_send, &fail_msg).await;
+                            return Err(err);
+                        }
+                        data_stream_err = Some(err);
+                    }
+                }
+                Some(()) = send_activity_rx.recv() => {
+                    last_sender_progress = Instant::now();
+                }
+                () = progress_deadline => {
+                    return Err(TransportError::SessionTimeout {
+                        stage: "TransferCompletion",
+                        timeout: idle_timeout,
+                    });
+                }
+                msg_res = codec.read_message(&mut ctrl_recv) => {
+                    let msg = match msg_res {
+                        Ok(m) => m,
+                        Err(ProtocolError::UnexpectedEof) => {
+                            if let Some(err) = data_stream_err.take() {
+                                return Err(err);
+                            }
+                            return Err(TransportError::Protocol(ProtocolError::TruncatedStream(
+                                "control stream closed before TransferComplete".into()
+                            )));
+                        }
+                        Err(e) => {
+                            if let Some(err) = data_stream_err.take() {
+                                return Err(err);
+                            }
+                            return Err(TransportError::Protocol(e));
+                        }
+                    };
+
+                    match msg {
+                        ControlMessage::TransferProgress(p) => {
+                            if p.transfer_id != transfer_id {
+                                continue;
+                            }
+                            last_sender_progress = Instant::now();
+                            last_ack_bytes = last_ack_bytes.max(p.total_transfer_verified_bytes);
+                            let updated_file_chunks = per_file_chunks
+                                .get(&p.file_id)
+                                .copied()
+                                .unwrap_or(0)
+                                .max(p.verified_chunks);
+                            per_file_chunks.insert(p.file_id, updated_file_chunks);
+                            last_ack_chunks = per_file_chunks.values().sum();
+                            if let Some((fname, fsize)) = file_lookup.get(&p.file_id) {
+                                // Empty 0-byte files emit TransferProgress only after FinalizeFile succeeds.
+                                if (*fsize == 0 || p.verified_bytes >= *fsize)
+                                    && finished_file_ids.insert(p.file_id)
+                                {
+                                    completed_files = completed_files.saturating_add(1);
+                                }
+                                if let Some(ptx) = &progress_tx {
+                                    let _ = ptx.try_send(TransferProgressEvent {
+                                        transfer_id,
+                                        file_id: p.file_id,
+                                        filename: fname.clone(),
+                                        total_files,
+                                        completed_files,
+                                        file_verified_bytes: p.verified_bytes,
+                                        file_size_bytes: *fsize,
+                                        overall: ProgressMetrics {
+                                            verified_bytes: last_ack_bytes,
+                                            total_bytes: total_size_bytes,
+                                            verified_chunks: last_ack_chunks,
+                                            total_chunks,
+                                            elapsed: started.elapsed(),
+                                        },
+                                    });
                                 }
                             }
-                        })
-                        .await;
-                        let _ = ctrl_send.finish();
-                        if let Some(c) = completed_msg {
-                            if c.transfer_id == transfer_id
-                                && c.verified_files == total_files
-                                && c.total_bytes_verified == total_size_bytes
-                            {
-                                transfer.begin_verification()?;
-                                transfer.complete()?;
-                                last_ack_bytes = c.total_bytes_verified;
-                                last_ack_chunks = total_chunks;
-                                cleanup_sender_record(&config.sender_state_dir, transfer_id);
-                                break SenderTransferStatus::Completed(c);
+                        }
+                        ControlMessage::TransferComplete(c) => {
+                            if c.transfer_id != transfer_id {
+                                return Err(TransportError::TransferIdMismatch);
                             }
-                        }
-                        transfer.pause()?;
-                        break SenderTransferStatus::Paused {
-                            reason,
-                            acknowledged_bytes: last_ack_bytes,
-                        };
-                    }
-                    Some(LocalControlCommand::Cancel(reason)) => {
-                        cancel_signal.cancel();
-                        let _ = codec.write_message(&mut ctrl_send, &ControlMessage::TransferCancel(TransferCancel {
-                            transfer_id,
-                            reason: reason.clone(),
-                        })).await;
-                        let _ = ctrl_send.finish();
-                        transfer.cancel(reason.clone())?;
-                        cleanup_sender_record(&config.sender_state_dir, transfer_id);
-                        break SenderTransferStatus::Cancelled { reason };
-                    }
-                    None => {
-                        local_cmd_rx = None;
-                    }
-                }
-            }
-            done_res = &mut stream_done_rx, if !data_streams_finished => {
-                data_streams_finished = true;
-                if let Ok(Err(err)) = done_res {
-                    if matches!(err, TransportError::SourceFileChanged(_)) {
-                        cancel_signal.cancel();
-                        let _ = transfer.fail(err.to_string(), false);
-                        cleanup_sender_record(&config.sender_state_dir, transfer_id);
-                        let fail_msg = ControlMessage::TransferFailure(TransferFailure {
-                            transfer_id,
-                            file_id: None,
-                            code: ProtocolErrorCode::InvalidMetadata,
-                            retryable: false,
-                            message: truncate_diagnostic(&err.to_string()),
-                        });
-                        send_terminal_control_message(codec, &mut ctrl_send, &fail_msg).await;
-                        return Err(err);
-                    }
-                    data_stream_err = Some(err);
-                }
-            }
-            msg_res = tokio::time::timeout(idle_timeout, codec.read_message(&mut ctrl_recv)) => {
-                let msg = match msg_res {
-                    Ok(Ok(m)) => m,
-                    Ok(Err(ProtocolError::UnexpectedEof)) => {
-                        cancel_signal.cancel();
-                        if let Some(err) = data_stream_err.take() {
-                            return Err(err);
-                        }
-                        return Err(TransportError::Protocol(ProtocolError::TruncatedStream(
-                            "control stream closed before TransferComplete".into()
-                        )));
-                    }
-                    Ok(Err(e)) => {
-                        cancel_signal.cancel();
-                        if let Some(err) = data_stream_err.take() {
-                            return Err(err);
-                        }
-                        return Err(TransportError::Protocol(e));
-                    }
-                    Err(_) => {
-                        cancel_signal.cancel();
-                        return Err(TransportError::SessionTimeout {
-                            stage: "TransferCompletion",
-                            timeout: idle_timeout,
-                        });
-                    }
-                };
-
-                match msg {
-                    ControlMessage::TransferProgress(p) => {
-                        if p.transfer_id != transfer_id {
-                            continue;
-                        }
-                        last_ack_bytes = last_ack_bytes.max(p.total_transfer_verified_bytes);
-                        last_ack_chunks = last_ack_chunks.max(p.verified_chunks);
-                        if let Some((fname, fsize)) = file_lookup.get(&p.file_id) {
-                            if p.verified_bytes >= *fsize && *fsize > 0 && finished_file_ids.insert(p.file_id) {
-                                completed_files = completed_files.saturating_add(1);
+                            if c.verified_files != total_files || c.total_bytes_verified != total_size_bytes {
+                                return Err(TransportError::Protocol(ProtocolError::InvalidMessage(
+                                    format!(
+                                        "TransferComplete counts ({} files, {} bytes) disagree with offer ({total_files} files, {total_size_bytes} bytes)",
+                                        c.verified_files, c.total_bytes_verified
+                                    )
+                                )));
                             }
+                            transfer.begin_verification()?;
+                            transfer.complete()?;
+                            last_ack_bytes = c.total_bytes_verified;
+                            last_ack_chunks = total_chunks;
                             if let Some(ptx) = &progress_tx {
+                                let last_fid = FileId::new(total_files.saturating_sub(1));
+                                let (fname, fsize) = file_lookup
+                                    .get(&last_fid)
+                                    .cloned()
+                                    .unwrap_or_else(|| (String::new(), 0));
                                 let _ = ptx.try_send(TransferProgressEvent {
                                     transfer_id,
-                                    file_id: p.file_id,
-                                    filename: fname.clone(),
+                                    file_id: last_fid,
+                                    filename: fname,
                                     total_files,
-                                    completed_files,
-                                    file_verified_bytes: p.verified_bytes,
-                                    file_size_bytes: *fsize,
+                                    completed_files: total_files,
+                                    file_verified_bytes: fsize,
+                                    file_size_bytes: fsize,
                                     overall: ProgressMetrics {
-                                        verified_bytes: last_ack_bytes,
+                                        verified_bytes: total_size_bytes,
                                         total_bytes: total_size_bytes,
-                                        verified_chunks: last_ack_chunks,
+                                        verified_chunks: total_chunks,
                                         total_chunks,
                                         elapsed: started.elapsed(),
                                     },
                                 });
                             }
-                        }
-                    }
-                    ControlMessage::TransferComplete(c) => {
-                        if c.transfer_id != transfer_id {
-                            return Err(TransportError::TransferIdMismatch);
-                        }
-                        if c.verified_files != total_files || c.total_bytes_verified != total_size_bytes {
-                            return Err(TransportError::Protocol(ProtocolError::InvalidMessage(
-                                format!(
-                                    "TransferComplete counts ({} files, {} bytes) disagree with offer ({total_files} files, {total_size_bytes} bytes)",
-                                    c.verified_files, c.total_bytes_verified
-                                )
-                            )));
-                        }
-                        cancel_signal.cancel();
-                        transfer.begin_verification()?;
-                        transfer.complete()?;
-                        last_ack_bytes = c.total_bytes_verified;
-                        last_ack_chunks = total_chunks;
-                        let _ = ctrl_send.finish();
-                        cleanup_sender_record(&config.sender_state_dir, transfer_id);
-                        break SenderTransferStatus::Completed(c);
-                    }
-                    ControlMessage::TransferPause(p) => {
-                        if p.transfer_id != transfer_id {
-                            return Err(TransportError::TransferIdMismatch);
-                        }
-                        cancel_signal.cancel();
-                        transfer.pause()?;
-                        let _ = ctrl_send.finish();
-                        break SenderTransferStatus::Paused {
-                            reason: p.reason,
-                            acknowledged_bytes: last_ack_bytes,
-                        };
-                    }
-                    ControlMessage::TransferCancel(c) => {
-                        if c.transfer_id != transfer_id {
-                            return Err(TransportError::TransferIdMismatch);
-                        }
-                        cancel_signal.cancel();
-                        transfer.cancel(c.reason.clone())?;
-                        let _ = ctrl_send.finish();
-                        cleanup_sender_record(&config.sender_state_dir, transfer_id);
-                        break SenderTransferStatus::Cancelled { reason: c.reason };
-                    }
-                    ControlMessage::TransferFailure(f) => {
-                        if f.transfer_id != transfer_id {
-                            return Err(TransportError::TransferIdMismatch);
-                        }
-                        cancel_signal.cancel();
-                        let _ = transfer.fail(f.message.clone(), f.retryable);
-                        if !f.retryable {
+                            let _ = ctrl_send.finish();
                             cleanup_sender_record(&config.sender_state_dir, transfer_id);
+                            return Ok(SenderTransferStatus::Completed(c));
                         }
-                        return Err(TransportError::TransferFailed {
-                            code: format!("{:?}", f.code),
-                            retryable: f.retryable,
-                            message: f.message,
-                        });
-                    }
-                    ControlMessage::Error(e) => {
-                        cancel_signal.cancel();
-                        let _ = transfer.fail(e.message.clone(), false);
-                        return Err(TransportError::RemoteProtocolError {
-                            code: format!("{:?}", e.code),
-                            message: e.message,
-                        });
-                    }
-                    ControlMessage::Ping(ping) => {
-                        let _ = codec.write_message(&mut ctrl_send, &ControlMessage::Pong(Pong {
-                            nonce: ping.nonce,
-                            timestamp_ms: ping.timestamp_ms,
-                        })).await;
-                    }
-                    other => {
-                        cancel_signal.cancel();
-                        return Err(TransportError::UnexpectedControlMessage {
-                            expected: "TransferProgress or TransferComplete",
-                            actual: other.kind(),
-                        });
+                        ControlMessage::TransferPause(p) => {
+                            if p.transfer_id != transfer_id {
+                                return Err(TransportError::TransferIdMismatch);
+                            }
+                            reset_code.store(QUIC_RESET_PAUSED, Ordering::Release);
+                            transfer.pause()?;
+                            let ack = ControlMessage::TransferPause(TransferPause {
+                                transfer_id,
+                                reason: p.reason.clone(),
+                            });
+                            let _ = codec.write_message(&mut ctrl_send, &ack).await;
+                            let _ = ctrl_send.finish();
+                            return Ok(SenderTransferStatus::Paused {
+                                reason: p.reason,
+                                acknowledged_bytes: last_ack_bytes,
+                            });
+                        }
+                        ControlMessage::TransferCancel(c) => {
+                            if c.transfer_id != transfer_id {
+                                return Err(TransportError::TransferIdMismatch);
+                            }
+                            reset_code.store(QUIC_RESET_CANCELLED, Ordering::Release);
+                            transfer.cancel(c.reason.clone())?;
+                            let ack = ControlMessage::TransferCancel(TransferCancel {
+                                transfer_id,
+                                reason: c.reason.clone(),
+                            });
+                            let _ = codec.write_message(&mut ctrl_send, &ack).await;
+                            let _ = ctrl_send.finish();
+                            cleanup_sender_record(&config.sender_state_dir, transfer_id);
+                            return Ok(SenderTransferStatus::Cancelled { reason: c.reason });
+                        }
+                        ControlMessage::TransferFailure(f) => {
+                            if f.transfer_id != transfer_id {
+                                return Err(TransportError::TransferIdMismatch);
+                            }
+                            let _ = transfer.fail(f.message.clone(), f.retryable);
+                            if !f.retryable {
+                                cleanup_sender_record(&config.sender_state_dir, transfer_id);
+                            }
+                            return Err(TransportError::TransferFailed {
+                                code: format!("{:?}", f.code),
+                                retryable: f.retryable,
+                                message: f.message,
+                            });
+                        }
+                        ControlMessage::Error(e) => {
+                            let _ = transfer.fail(e.message.clone(), false);
+                            return Err(TransportError::RemoteProtocolError {
+                                code: format!("{:?}", e.code),
+                                message: e.message,
+                            });
+                        }
+                        ControlMessage::Ping(ping) => {
+                            let _ = codec.write_message(&mut ctrl_send, &ControlMessage::Pong(Pong {
+                                nonce: ping.nonce,
+                                timestamp_ms: ping.timestamp_ms,
+                            })).await;
+                        }
+                        ControlMessage::Pong(_) => {}
+                        other => {
+                            return Err(TransportError::UnexpectedControlMessage {
+                                expected: "TransferProgress or TransferComplete",
+                                actual: other.kind(),
+                            });
+                        }
                     }
                 }
             }
         }
-    };
+    }
+    .await;
 
+    stop_and_drain_sender_streams(&stop_reading, &reset_streams, &mut stream_task).await;
+
+    let status = status_res?;
     let elapsed = started.elapsed();
     let files_only: Vec<PreparedSourceFile> =
         files_with_bitmaps.into_iter().map(|(f, _, _)| f).collect();
@@ -1215,6 +1295,136 @@ async fn run_sender_data_phase(
     })
 }
 
+async fn stop_and_drain_sender_streams(
+    stop_reading: &ShutdownSignal,
+    reset_streams: &ShutdownSignal,
+    stream_task: &mut Option<tokio::task::JoinHandle<()>>,
+) {
+    stop_reading.cancel();
+    reset_streams.cancel();
+    if let Some(mut handle) = stream_task.take() {
+        if tokio::time::timeout(Duration::from_secs(2), &mut handle)
+            .await
+            .is_err()
+        {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ordered_sender_local_stop(
+    is_cancel: bool,
+    reason: Option<String>,
+    codec: &FrameCodec,
+    ctrl_send: &mut quinn::SendStream,
+    ctrl_recv: &mut quinn::RecvStream,
+    transfer: &mut Transfer,
+    transfer_id: TransferId,
+    total_files: u32,
+    total_size_bytes: u64,
+    sender_state_dir: &Option<std::path::PathBuf>,
+    stop_reading: &ShutdownSignal,
+    reset_streams: &ShutdownSignal,
+    reset_code: &Arc<AtomicU32>,
+    stream_task: &mut Option<tokio::task::JoinHandle<()>>,
+    last_ack_bytes: &mut u64,
+    last_ack_chunks: &mut u64,
+    total_chunks: u64,
+) -> Result<SenderTransferStatus, TransportError> {
+    stop_reading.cancel();
+    reset_code.store(
+        if is_cancel {
+            QUIC_RESET_CANCELLED
+        } else {
+            QUIC_RESET_PAUSED
+        },
+        Ordering::Release,
+    );
+
+    let msg = if is_cancel {
+        ControlMessage::TransferCancel(TransferCancel {
+            transfer_id,
+            reason: reason.clone(),
+        })
+    } else {
+        ControlMessage::TransferPause(TransferPause {
+            transfer_id,
+            reason: reason.clone(),
+        })
+    };
+    let wrote_ok = codec.write_message(ctrl_send, &msg).await.is_ok();
+    let _ = ctrl_send.finish();
+
+    if wrote_ok {
+        let deadline = tokio::time::Instant::now() + CONTROL_ACK_TIMEOUT;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline - now;
+            match tokio::time::timeout(remaining, codec.read_message(ctrl_recv)).await {
+                Ok(Ok(ControlMessage::TransferProgress(p))) => {
+                    if p.transfer_id == transfer_id {
+                        *last_ack_bytes = (*last_ack_bytes).max(p.total_transfer_verified_bytes);
+                    }
+                }
+                Ok(Ok(ControlMessage::Ping(_))) | Ok(Ok(ControlMessage::Pong(_))) => {}
+                Ok(Ok(ControlMessage::TransferComplete(c))) => {
+                    if c.transfer_id == transfer_id
+                        && c.verified_files == total_files
+                        && c.total_bytes_verified == total_size_bytes
+                    {
+                        stop_and_drain_sender_streams(stop_reading, reset_streams, stream_task)
+                            .await;
+                        transfer.begin_verification()?;
+                        transfer.complete()?;
+                        *last_ack_bytes = c.total_bytes_verified;
+                        *last_ack_chunks = total_chunks;
+                        cleanup_sender_record(sender_state_dir, transfer_id);
+                        return Ok(SenderTransferStatus::Completed(c));
+                    }
+                    break;
+                }
+                Ok(Ok(ControlMessage::TransferCancel(c))) if c.transfer_id == transfer_id => {
+                    stop_and_drain_sender_streams(stop_reading, reset_streams, stream_task).await;
+                    transfer.cancel(c.reason.clone())?;
+                    cleanup_sender_record(sender_state_dir, transfer_id);
+                    return Ok(SenderTransferStatus::Cancelled { reason: c.reason });
+                }
+                Ok(Ok(ControlMessage::TransferPause(p))) if p.transfer_id == transfer_id => {
+                    if is_cancel {
+                        continue;
+                    }
+                    stop_and_drain_sender_streams(stop_reading, reset_streams, stream_task).await;
+                    transfer.pause()?;
+                    return Ok(SenderTransferStatus::Paused {
+                        reason: p.reason.or(reason),
+                        acknowledged_bytes: *last_ack_bytes,
+                    });
+                }
+                Ok(Ok(_)) | Ok(Err(_)) | Err(_) => break,
+            }
+        }
+    }
+
+    stop_and_drain_sender_streams(stop_reading, reset_streams, stream_task).await;
+    if is_cancel {
+        transfer.cancel(reason.clone())?;
+        cleanup_sender_record(sender_state_dir, transfer_id);
+        Ok(SenderTransferStatus::Cancelled { reason })
+    } else {
+        transfer.pause()?;
+        Ok(SenderTransferStatus::Paused {
+            reason,
+            acknowledged_bytes: *last_ack_bytes,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn stream_all_missing_files(
     connection: quinn::Connection,
     transfer_id: TransferId,
@@ -1222,40 +1432,54 @@ async fn stream_all_missing_files(
     chunk_size_bytes: u32,
     files: Vec<(PreparedSourceFile, ChunkBitmap, FileResumeStatus)>,
     stream_sem: Arc<Semaphore>,
-    cancel_signal: ShutdownSignal,
+    buffer_budget: Arc<ChunkBufferBudget>,
+    stop_reading: ShutdownSignal,
+    reset_streams: ShutdownSignal,
+    reset_code: Arc<AtomicU32>,
+    send_activity_tx: mpsc::Sender<()>,
 ) -> Result<(), TransportError> {
     let mut join_set: JoinSet<Result<(), TransportError>> = JoinSet::new();
 
     for (file, bitmap, status) in files {
-        if status == FileResumeStatus::Completed {
+        if status == FileResumeStatus::Completed || stop_reading.is_cancelled() {
             continue;
         }
         let permit = tokio::select! {
             res = stream_sem.clone().acquire_owned() => {
                 res.map_err(|_| TransportError::Cancelled)?
             }
-            () = wait_cancelled(&cancel_signal) => {
+            () = wait_cancelled(&stop_reading) => {
+                break;
+            }
+            () = wait_cancelled(&reset_streams) => {
                 break;
             }
         };
 
-        // Drain any finished stream errors eagerly before starting next file
         while let Some(joined) = join_set.try_join_next() {
             match joined {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
-                    cancel_signal.cancel();
+                    stop_reading.cancel();
+                    reset_streams.cancel();
+                    join_set.abort_all();
                     return Err(e);
                 }
-                Err(_je) => {
-                    cancel_signal.cancel();
+                Err(_) => {
+                    stop_reading.cancel();
+                    reset_streams.cancel();
+                    join_set.abort_all();
                     return Err(TransportError::Cancelled);
                 }
             }
         }
 
         let conn = connection.clone();
-        let file_cancel = cancel_signal.clone();
+        let budget_c = Arc::clone(&buffer_budget);
+        let stop_c = stop_reading.clone();
+        let reset_c = reset_streams.clone();
+        let code_c = Arc::clone(&reset_code);
+        let act_c = send_activity_tx.clone();
         join_set.spawn(async move {
             let _permit = permit;
             stream_single_file(
@@ -1265,7 +1489,11 @@ async fn stream_all_missing_files(
                 chunk_size_bytes,
                 file,
                 bitmap,
-                file_cancel,
+                budget_c,
+                stop_c,
+                reset_c,
+                code_c,
+                act_c,
             )
             .await
         });
@@ -1275,12 +1503,14 @@ async fn stream_all_missing_files(
         match joined {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                cancel_signal.cancel();
+                stop_reading.cancel();
+                reset_streams.cancel();
                 join_set.abort_all();
                 return Err(e);
             }
             Err(_) => {
-                cancel_signal.cancel();
+                stop_reading.cancel();
+                reset_streams.cancel();
                 join_set.abort_all();
                 return Err(TransportError::Cancelled);
             }
@@ -1291,7 +1521,8 @@ async fn stream_all_missing_files(
 }
 
 /// Streams missing chunks of one file over a single QUIC unidirectional stream using
-/// TWO recycled chunk buffers (`O(1)` memory + disk-to-network backpressure).
+/// global [`ChunkBufferBudget`]-accounted recycled chunk buffers.
+#[allow(clippy::too_many_arguments)]
 async fn stream_single_file(
     connection: quinn::Connection,
     transfer_id: TransferId,
@@ -1299,7 +1530,11 @@ async fn stream_single_file(
     chunk_size_bytes: u32,
     file: PreparedSourceFile,
     bitmap: ChunkBitmap,
-    cancel_signal: ShutdownSignal,
+    buffer_budget: Arc<ChunkBufferBudget>,
+    stop_reading: ShutdownSignal,
+    reset_streams: ShutdownSignal,
+    reset_code: Arc<AtomicU32>,
+    send_activity_tx: mpsc::Sender<()>,
 ) -> Result<(), TransportError> {
     let file_id = file.file_id;
     let geom = ChunkGeometry::new(file.metadata.size_bytes, chunk_size_bytes)?;
@@ -1314,18 +1549,43 @@ async fn stream_single_file(
     };
     header.write_to(&mut send).await?;
 
-    // Double-buffered zero-churn pipeline: 2 preallocated buffers recycled between
-    // blocking disk reader + BLAKE3 hasher and async QUIC writer.
-    let (empty_tx, empty_rx) = mpsc::channel::<Vec<u8>>(2);
-    let (full_tx, mut full_rx) = mpsc::channel::<(ChunkFrameHeader, Vec<u8>)>(2);
-    let buf_cap = (chunk_size_bytes as usize).min(file.metadata.size_bytes.max(1) as usize);
-    let _ = empty_tx.try_send(vec![0u8; buf_cap]);
-    let _ = empty_tx.try_send(vec![0u8; buf_cap]);
+    if file.metadata.size_bytes == 0 {
+        let trailer = StreamTrailer {
+            transfer_id,
+            file_id,
+            chunks_sent: 0,
+        };
+        trailer.write_to(&mut send).await?;
+        let _ = send_activity_tx.try_send(());
+        send.finish()?;
+        let _ = send.stopped().await;
+        return Ok(());
+    }
+
+    let buf_cap = (chunk_size_bytes as usize).min(file.metadata.size_bytes as usize);
+    let lease1 = tokio::select! {
+        res = buffer_budget.acquire(buf_cap, &reset_streams) => res?,
+        () = wait_cancelled(&stop_reading) => {
+            wait_cancelled(&reset_streams).await;
+            let _ = send.reset(reset_code.load(Ordering::Acquire).into());
+            return Err(TransportError::Cancelled);
+        }
+    };
+    let opt_lease2 = buffer_budget.try_acquire(buf_cap);
+    let cap_count = if opt_lease2.is_some() { 2 } else { 1 };
+
+    let (empty_tx, empty_rx) = mpsc::channel::<BudgetedChunkBuf>(cap_count);
+    let (full_tx, mut full_rx) = mpsc::channel::<(ChunkFrameHeader, BudgetedChunkBuf)>(cap_count);
+    let _ = empty_tx.try_send(BudgetedChunkBuf::new(buf_cap, lease1));
+    if let Some(lease2) = opt_lease2 {
+        let _ = empty_tx.try_send(BudgetedChunkBuf::new(buf_cap, lease2));
+    }
 
     let expected_size = file.metadata.size_bytes;
     let expected_mtime = file.snapshot_mtime_unix_ns;
     let source_path = file.source_path.clone();
-    let reader_cancel = cancel_signal.clone();
+    let reader_stop = stop_reading.clone();
+    let reader_reset = reset_streams.clone();
 
     let reader_handle = tokio::task::spawn_blocking(move || {
         read_missing_chunks_blocking(
@@ -1338,21 +1598,31 @@ async fn stream_single_file(
             expected_mtime,
             empty_rx,
             full_tx,
-            reader_cancel,
+            reader_stop,
+            reader_reset,
         )
     });
 
     let mut chunks_sent: u64 = 0;
+    let mut aborted_before_eof = false;
     loop {
         tokio::select! {
-            () = wait_cancelled(&cancel_signal) => {
-                let _ = send.reset(0u32.into());
+            () = wait_cancelled(&reset_streams) => {
+                drop(full_rx);
+                drop(empty_tx);
+                let _ = reader_handle.await;
+                let _ = send.reset(reset_code.load(Ordering::Acquire).into());
                 return Err(TransportError::Cancelled);
             }
             item = full_rx.recv() => {
                 match item {
                     Some((chunk_hdr, buf)) => {
-                        write_chunk_frame(&mut send, &chunk_hdr, &buf).await?;
+                        if stop_reading.is_cancelled() {
+                            aborted_before_eof = true;
+                            break;
+                        }
+                        write_chunk_frame(&mut send, &chunk_hdr, &buf.data).await?;
+                        let _ = send_activity_tx.try_send(());
                         chunks_sent += 1;
                         let _ = empty_tx.send(buf).await;
                     }
@@ -1362,9 +1632,19 @@ async fn stream_single_file(
         }
     }
 
+    drop(full_rx);
+    drop(empty_tx);
+
     let reader_res = reader_handle
         .await
         .map_err(|e| TransportError::SourceFileChanged(format!("disk reader failed: {e}")))?;
+
+    if aborted_before_eof || stop_reading.is_cancelled() {
+        wait_cancelled(&reset_streams).await;
+        let _ = send.reset(reset_code.load(Ordering::Acquire).into());
+        return Err(TransportError::Cancelled);
+    }
+
     reader_res?;
 
     let trailer = StreamTrailer {
@@ -1388,9 +1668,10 @@ fn read_missing_chunks_blocking(
     bitmap: ChunkBitmap,
     expected_size: u64,
     expected_mtime: Option<u128>,
-    mut empty_rx: mpsc::Receiver<Vec<u8>>,
-    full_tx: mpsc::Sender<(ChunkFrameHeader, Vec<u8>)>,
-    cancel_signal: ShutdownSignal,
+    mut empty_rx: mpsc::Receiver<BudgetedChunkBuf>,
+    full_tx: mpsc::Sender<(ChunkFrameHeader, BudgetedChunkBuf)>,
+    stop_reading: ShutdownSignal,
+    reset_streams: ShutdownSignal,
 ) -> Result<(), TransportError> {
     let mut file = File::open(source_path).map_err(|e| {
         TransportError::SourceFileChanged(format!("{}: {e}", source_path.display()))
@@ -1411,25 +1692,28 @@ fn read_missing_chunks_blocking(
     }
 
     for chunk_index in bitmap.iter_missing() {
-        if cancel_signal.is_cancelled() {
+        if stop_reading.is_cancelled() || reset_streams.is_cancelled() {
             return Err(TransportError::Cancelled);
         }
         let Some(mut buf) = empty_rx.blocking_recv() else {
             return Err(TransportError::Cancelled);
         };
+        if stop_reading.is_cancelled() || reset_streams.is_cancelled() {
+            return Err(TransportError::Cancelled);
+        }
         let offset_bytes = geom.chunk_offset(chunk_index)?;
         let expected_len = geom.expected_chunk_len(chunk_index)?;
-        buf.resize(expected_len as usize, 0);
+        buf.data.resize(expected_len as usize, 0);
 
         file.seek(SeekFrom::Start(offset_bytes))?;
-        file.read_exact(&mut buf).map_err(|e| {
+        file.read_exact(&mut buf.data).map_err(|e| {
             TransportError::SourceFileChanged(format!(
                 "failed reading '{}' chunk {chunk_index}: {e}",
                 source_path.display()
             ))
         })?;
 
-        let chunk_blake3 = *blake3::hash(&buf).as_bytes();
+        let chunk_blake3 = *blake3::hash(&buf.data).as_bytes();
         let hdr = ChunkFrameHeader {
             transfer_id,
             file_id,
@@ -1470,13 +1754,13 @@ enum StorageActorCmd {
         chunk_index: u64,
         offset_bytes: u64,
         chunk_blake3: [u8; 32],
-        payload: Vec<u8>,
-        recycle_tx: mpsc::Sender<Vec<u8>>,
+        payload: BudgetedChunkBuf,
+        recycle_tx: mpsc::Sender<BudgetedChunkBuf>,
         reply: oneshot::Sender<Result<(), StorageError>>,
     },
-    FinalizeFile {
+    FinishFile {
         file_id: FileId,
-        reply: oneshot::Sender<Result<FinalizedFileInfo, StorageError>>,
+        reply: oneshot::Sender<Result<DurableProgressSnapshot, StorageError>>,
     },
     FinalizeTransfer {
         reply: oneshot::Sender<Result<Vec<FinalizedFileInfo>, StorageError>>,
@@ -1519,6 +1803,7 @@ pub(crate) async fn handle_receiver_transfer<F, Fut>(
     storage_mgr: &Arc<StorageManager>,
     mut shutdown_rx: watch::Receiver<bool>,
     approve: F,
+    mut local_cmd_rx: Option<mpsc::Receiver<LocalControlCommand>>,
     progress_tx: Option<mpsc::Sender<TransferProgressEvent>>,
 ) -> Result<ReceiverTransferOutcome, TransportError>
 where
@@ -1588,20 +1873,16 @@ where
         }
     };
 
-    let _transfer_permit: OwnedSemaphorePermit = match admission.try_acquire_transfer() {
-        Ok(p) => p,
-        Err(err) => {
-            let err_msg = ControlMessage::Error(ProtocolErrorMessage {
-                code: ProtocolErrorCode::ResourceExhausted,
-                message: err.to_string(),
-            });
-            send_terminal_control_message(codec, &mut ctrl_send, &err_msg).await;
-            return Err(err);
-        }
-    };
-
     let started = Instant::now();
-    let (mut transfer, storage_session, offer_digest, chunk_size_bytes, resumed) = match first_msg {
+    let (
+        mut transfer,
+        storage_session,
+        offer_digest,
+        chunk_size_bytes,
+        resumed,
+        _transfer_permit,
+        completed_on_resume,
+    ) = match first_msg {
         ControlMessage::TransferOffer(offer) => {
             if offer.sender_device_id != peer_device_id {
                 let err_msg = ControlMessage::Error(ProtocolErrorMessage {
@@ -1661,12 +1942,30 @@ where
                 );
             validate_chunk_size(accepted_chunk_size)?;
 
-            // Enforce storage quotas, disk space, and manifest ceilings BEFORE user approval prompt.
+            // Acquire pending approval permit separately so unapproved offers NEVER consume
+            // active transfer capacity while waiting on interactive prompts.
+            let pending_approval_permit: OwnedSemaphorePermit =
+                match admission.try_acquire_pending_approval() {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let err_msg = ControlMessage::Error(ProtocolErrorMessage {
+                            code: ProtocolErrorCode::ResourceExhausted,
+                            message: err.to_string(),
+                        });
+                        send_terminal_control_message(codec, &mut ctrl_send, &err_msg).await;
+                        return Err(err);
+                    }
+                };
+
+            // Atomically reserve pending staging quota BEFORE approval so concurrent offers
+            // cannot double-spend staging quotas; dropped automatically on reject/timeout.
             let mgr_pre = Arc::clone(storage_mgr);
+            let tid_pre = offer.transfer_id;
             let files_pre = offer.files.clone();
             let total_pre = offer.total_size_bytes;
             let preflight_res = tokio::task::spawn_blocking(move || {
-                mgr_pre.preflight_check_offer(
+                mgr_pre.preflight_and_reserve_offer(
+                    tid_pre,
                     peer_device_id,
                     &files_pre,
                     total_pre,
@@ -1675,23 +1974,26 @@ where
             })
             .await
             .map_err(|e| TransportError::Storage(StorageError::OfferValidation(e.to_string())))?;
-            if let Err(storage_err) = preflight_res {
-                let code = match &storage_err {
-                    StorageError::StagingQuotaExceeded { .. } => {
-                        ProtocolErrorCode::ResourceExhausted
-                    }
-                    _ => ProtocolErrorCode::StorageError,
-                };
-                let fail_msg = ControlMessage::TransferFailure(TransferFailure {
-                    transfer_id: offer.transfer_id,
-                    file_id: None,
-                    code,
-                    retryable: false,
-                    message: truncate_diagnostic(&storage_err.to_string()),
-                });
-                send_terminal_control_message(codec, &mut ctrl_send, &fail_msg).await;
-                return Err(TransportError::Storage(storage_err));
-            }
+            let quota_guard: PendingQuotaGuard = match preflight_res {
+                Ok(g) => g,
+                Err(storage_err) => {
+                    let code = match &storage_err {
+                        StorageError::StagingQuotaExceeded { .. } => {
+                            ProtocolErrorCode::ResourceExhausted
+                        }
+                        _ => ProtocolErrorCode::StorageError,
+                    };
+                    let fail_msg = ControlMessage::TransferFailure(TransferFailure {
+                        transfer_id: offer.transfer_id,
+                        file_id: None,
+                        code,
+                        retryable: false,
+                        message: truncate_diagnostic(&storage_err.to_string()),
+                    });
+                    send_terminal_control_message(codec, &mut ctrl_send, &fail_msg).await;
+                    return Err(TransportError::Storage(storage_err));
+                }
+            };
 
             let offer_digest = offer.canonical_digest(negotiated.version)?;
             let mut transfer = Transfer::new(
@@ -1732,6 +2034,8 @@ where
             };
 
             if let Err(reason) = approval_res {
+                drop(quota_guard);
+                drop(pending_approval_permit);
                 transfer.reject(reason.clone())?;
                 let reject = ControlMessage::TransferReject(TransferReject {
                     transfer_id: offer.transfer_id,
@@ -1752,19 +2056,39 @@ where
                 });
             }
 
+            // Acquire active transfer capacity ONLY AFTER approval succeeds!
+            let transfer_permit: OwnedSemaphorePermit = match admission.try_acquire_transfer() {
+                Ok(p) => p,
+                Err(err) => {
+                    drop(quota_guard);
+                    drop(pending_approval_permit);
+                    let _ = transfer.fail(err.to_string(), true);
+                    let fail_msg = ControlMessage::TransferFailure(TransferFailure {
+                        transfer_id: offer.transfer_id,
+                        file_id: None,
+                        code: ProtocolErrorCode::ResourceExhausted,
+                        retryable: true,
+                        message: truncate_diagnostic(&err.to_string()),
+                    });
+                    send_terminal_control_message(codec, &mut ctrl_send, &fail_msg).await;
+                    return Err(err);
+                }
+            };
+
             let mgr = Arc::clone(storage_mgr);
             let files_clone = offer.files.clone();
             let total_size = offer.total_size_bytes;
             let tid = offer.transfer_id;
             let ver = negotiated.version;
             let storage_res = tokio::task::spawn_blocking(move || {
-                mgr.create_transfer_session(
+                mgr.create_transfer_session_with_reservation(
                     tid,
                     peer_device_id,
                     ver,
                     &files_clone,
                     total_size,
                     accepted_chunk_size,
+                    Some(quota_guard),
                 )
             })
             .await
@@ -1773,6 +2097,8 @@ where
             let storage_session = match storage_res {
                 Ok(s) => s,
                 Err(storage_err) => {
+                    drop(pending_approval_permit);
+                    drop(transfer_permit);
                     let _ = transfer.fail(storage_err.to_string(), false);
                     let fail_msg = ControlMessage::TransferFailure(TransferFailure {
                         transfer_id: offer.transfer_id,
@@ -1797,6 +2123,7 @@ where
                 )
                 .await?;
             transfer.start_transfer()?;
+            drop(pending_approval_permit);
 
             (
                 transfer,
@@ -1804,6 +2131,8 @@ where
                 offer_digest,
                 accepted_chunk_size,
                 false,
+                transfer_permit,
+                HashSet::new(),
             )
         }
         ControlMessage::TransferResumeRequest(req) => {
@@ -1835,6 +2164,18 @@ where
                 });
             }
 
+            let transfer_permit: OwnedSemaphorePermit = match admission.try_acquire_transfer() {
+                Ok(p) => p,
+                Err(err) => {
+                    let err_msg = ControlMessage::Error(ProtocolErrorMessage {
+                        code: ProtocolErrorCode::ResourceExhausted,
+                        message: err.to_string(),
+                    });
+                    send_terminal_control_message(codec, &mut ctrl_send, &err_msg).await;
+                    return Err(err);
+                }
+            };
+
             let mgr = Arc::clone(storage_mgr);
             let tid = req.transfer_id;
             let digest = req.canonical_offer_digest;
@@ -1858,6 +2199,7 @@ where
             let storage_session = match inspect_res {
                 Ok(ResumeInspection::Ready(s)) => *s,
                 Ok(ResumeInspection::Rejected { reason, .. }) => {
+                    drop(transfer_permit);
                     let reject_resp =
                         ControlMessage::TransferResumeResponse(TransferResumeResponse {
                             transfer_id: req.transfer_id,
@@ -1875,6 +2217,7 @@ where
                     });
                 }
                 Err(storage_err) => {
+                    drop(transfer_permit);
                     let err_msg = ControlMessage::Error(ProtocolErrorMessage {
                         code: ProtocolErrorCode::StorageError,
                         message: truncate_diagnostic(&storage_err.to_string()),
@@ -1886,6 +2229,11 @@ where
 
             let chunk_size = storage_session.manifest().chunk_size_bytes;
             let resume_states = storage_session.resume_states()?;
+            let completed_on_resume: HashSet<FileId> = resume_states
+                .iter()
+                .filter(|r| r.status == FileResumeStatus::Completed)
+                .map(|r| r.file_id)
+                .collect();
             let mut transfer = Transfer::new(
                 req.transfer_id,
                 TransferRole::Receiver,
@@ -1915,6 +2263,8 @@ where
                 req.canonical_offer_digest,
                 chunk_size,
                 true,
+                transfer_permit,
+                completed_on_resume,
             )
         }
         other => {
@@ -1937,7 +2287,6 @@ where
     let total_files = storage_session.manifest().files.len() as u32;
     let total_size_bytes = storage_session.manifest().total_size_bytes;
 
-    // Build synchronized file dispatch table so duplicate/already-completed uni-streams are rejected cleanly.
     let mut dispatch_map = HashMap::with_capacity(storage_session.manifest().files.len());
     let mut total_chunks: u64 = 0;
     let mut incomplete_files: usize = 0;
@@ -1946,7 +2295,8 @@ where
         let geom = storage_session.file_geometry(entry.file_id)?;
         let bm = storage_session.file_bitmap(entry.file_id)?.clone();
         total_chunks = total_chunks.saturating_add(geom.chunk_count());
-        let is_done = entry.status == meshdrop_storage::FileCommitStatus::Finalized;
+        let is_done = entry.status == meshdrop_storage::FileCommitStatus::Finalized
+            || completed_on_resume.contains(&entry.file_id);
         if !is_done {
             incomplete_files += 1;
         }
@@ -1972,35 +2322,82 @@ where
         .limits
         .max_concurrent_data_streams
         .clamp(1, MAX_CONCURRENT_DATA_STREAMS);
-    let max_buf_mem = storage_mgr.config().limits.max_buffered_chunk_memory;
-    let actor_queue_cap = (max_buf_mem / (chunk_size_bytes as usize).max(1)).clamp(2, 16);
+    let buffer_budget = Arc::clone(admission.buffer_budget());
+    let actor_queue_cap =
+        (buffer_budget.capacity_bytes() / (chunk_size_bytes as usize).max(1)).clamp(2, 16);
 
     let (actor_tx, mut actor_rx) = mpsc::channel::<StorageActorCmd>(actor_queue_cap);
     let (durable_progress_tx, mut durable_progress_rx) =
         mpsc::channel::<DurableProgressSnapshot>(32);
+    let (payload_activity_tx, mut payload_activity_rx) = mpsc::channel::<()>(64);
 
-    let actor_handle = tokio::task::spawn_blocking(move || {
-        run_storage_actor(storage_session, &mut actor_rx, durable_progress_tx)
+    let actor_handle = tokio::task::spawn_blocking({
+        let act_tx = payload_activity_tx.clone();
+        move || run_storage_actor(storage_session, &mut actor_rx, durable_progress_tx, act_tx)
     });
 
     let stream_sem = Arc::new(Semaphore::new(max_streams));
     let worker_cancel = ShutdownSignal::new();
-    let mut workers: JoinSet<Result<(FileId, FinalizedFileInfo), TransportError>> = JoinSet::new();
+    let mut workers: JoinSet<Result<(FileId, DurableProgressSnapshot), TransportError>> =
+        JoinSet::new();
     let mut completed_count = total_files.saturating_sub(incomplete_files as u32);
-    let mut finalized_results = Vec::new();
-    let mut last_activity = Instant::now();
+    // Payload-progress clock: NEVER reset by Ping/Pong control keepalives!
+    let mut last_payload_progress = Instant::now();
 
     let terminal_result: Result<(), TransportError> = async {
         while completed_count < total_files {
             let inactivity_deadline =
                 tokio::time::sleep_until(tokio::time::Instant::from_std(
-                    last_activity + limits.transfer_inactivity_timeout,
+                    last_payload_progress + limits.transfer_inactivity_timeout,
                 ));
 
             tokio::select! {
+                cmd_opt = async {
+                    match &mut local_cmd_rx {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }, if local_cmd_rx.is_some() => {
+                    match cmd_opt {
+                        Some(LocalControlCommand::Cancel(reason)) => {
+                            return execute_receiver_cancel(
+                                &worker_cancel,
+                                &mut workers,
+                                &actor_tx,
+                                &mut transfer,
+                                transfer_id,
+                                reason,
+                                codec,
+                                &mut ctrl_send,
+                                &mut ctrl_recv,
+                            ).await;
+                        }
+                        Some(LocalControlCommand::Pause(reason)) => {
+                            worker_cancel.cancel();
+                            workers.abort_all();
+                            while workers.join_next().await.is_some() {}
+                            let _ = send_pause_storage(&actor_tx).await;
+                            let _ = transfer.pause();
+                            let pause = ControlMessage::TransferPause(TransferPause {
+                                transfer_id,
+                                reason: reason.clone(),
+                            });
+                            send_terminal_and_drain(codec, &mut ctrl_send, &mut ctrl_recv, &pause).await;
+                            return Err(TransportError::TransferPaused {
+                                transfer_id,
+                                reason: reason.unwrap_or_else(|| "paused by receiver".to_string()),
+                            });
+                        }
+                        None => {
+                            local_cmd_rx = None;
+                        }
+                    }
+                }
                 changed = shutdown_rx.changed() => {
                     let _ = changed;
                     worker_cancel.cancel();
+                    workers.abort_all();
+                    while workers.join_next().await.is_some() {}
                     let _ = send_pause_storage(&actor_tx).await;
                     let _ = transfer.pause();
                     let pause = ControlMessage::TransferPause(TransferPause {
@@ -2015,14 +2412,16 @@ where
                 }
                 () = inactivity_deadline => {
                     worker_cancel.cancel();
+                    workers.abort_all();
+                    while workers.join_next().await.is_some() {}
                     let _ = send_pause_storage(&actor_tx).await;
-                    let _ = transfer.fail("transfer inactivity timeout", true);
+                    let _ = transfer.fail("transfer payload inactivity timeout", true);
                     let fail = ControlMessage::TransferFailure(TransferFailure {
                         transfer_id,
                         file_id: None,
                         code: ProtocolErrorCode::SessionTimeout,
                         retryable: true,
-                        message: "transfer inactivity deadline expired".to_string(),
+                        message: "transfer inactivity deadline expired without payload progress".to_string(),
                     });
                     send_terminal_control_message(codec, &mut ctrl_send, &fail).await;
                     return Err(TransportError::SessionTimeout {
@@ -2030,47 +2429,33 @@ where
                         timeout: limits.transfer_inactivity_timeout,
                     });
                 }
+                Some(()) = payload_activity_rx.recv() => {
+                    last_payload_progress = Instant::now();
+                }
                 Some(snap) = durable_progress_rx.recv() => {
-                    last_activity = Instant::now();
-                    let _ = codec.write_message(&mut ctrl_send, &ControlMessage::TransferProgress(TransferProgress {
+                    last_payload_progress = Instant::now();
+                    emit_receiver_progress_snapshot(
+                        codec,
+                        &mut ctrl_send,
+                        &progress_tx,
+                        &dispatch,
                         transfer_id,
-                        file_id: snap.file_id,
-                        verified_chunks: snap.file_verified_chunks,
-                        verified_bytes: snap.file_verified_bytes,
-                        total_transfer_verified_bytes: snap.total_verified_bytes,
-                    })).await;
-                    if let Some(ptx) = &progress_tx {
-                        let (fname, fsize) = {
-                            let guard = dispatch.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                            guard.get(&snap.file_id).map_or_else(
-                                || (String::new(), 0),
-                                |d| (d.filename.clone(), d.size_bytes),
-                            )
-                        };
-                        let _ = ptx.try_send(TransferProgressEvent {
-                            transfer_id,
-                            file_id: snap.file_id,
-                            filename: fname,
-                            total_files,
-                            completed_files: completed_count,
-                            file_verified_bytes: snap.file_verified_bytes,
-                            file_size_bytes: fsize,
-                            overall: ProgressMetrics {
-                                verified_bytes: snap.total_verified_bytes,
-                                total_bytes: total_size_bytes,
-                                verified_chunks: snap.file_verified_chunks,
-                                total_chunks,
-                                elapsed: started.elapsed(),
-                            },
-                        });
-                    }
+                        total_files,
+                        completed_count,
+                        total_size_bytes,
+                        total_chunks,
+                        started,
+                        snap,
+                        true,
+                    )
+                    .await;
                 }
                 ctrl_msg = codec.read_message(&mut ctrl_recv) => {
-                    last_activity = Instant::now();
                     match ctrl_msg {
                         Ok(ControlMessage::TransferPause(p)) => {
                             worker_cancel.cancel();
                             workers.abort_all();
+                            while workers.join_next().await.is_some() {}
                             let _ = send_pause_storage(&actor_tx).await;
                             let _ = transfer.pause();
                             let ack_pause = ControlMessage::TransferPause(TransferPause {
@@ -2084,19 +2469,33 @@ where
                             });
                         }
                         Ok(ControlMessage::TransferCancel(c)) => {
-                            worker_cancel.cancel();
-                            let _ = send_cancel_storage(&actor_tx).await;
-                            let _ = transfer.cancel(c.reason);
-                            return Err(TransportError::Cancelled);
+                            return execute_receiver_cancel(
+                                &worker_cancel,
+                                &mut workers,
+                                &actor_tx,
+                                &mut transfer,
+                                transfer_id,
+                                c.reason,
+                                codec,
+                                &mut ctrl_send,
+                                &mut ctrl_recv,
+                            )
+                            .await;
                         }
                         Ok(ControlMessage::Ping(ping)) => {
+                            // Control liveness response ONLY — NEVER resets `last_payload_progress`!
                             codec.write_message(&mut ctrl_send, &ControlMessage::Pong(Pong {
                                 nonce: ping.nonce,
                                 timestamp_ms: ping.timestamp_ms,
                             })).await?;
                         }
+                        Ok(ControlMessage::Pong(_)) => {
+                            // Keepalive echo does not count as payload progress.
+                        }
                         Ok(other) => {
                             worker_cancel.cancel();
+                            workers.abort_all();
+                            while workers.join_next().await.is_some() {}
                             let _ = send_pause_storage(&actor_tx).await;
                             return Err(TransportError::UnexpectedControlMessage {
                                 expected: "TransferPause, TransferCancel, or Ping",
@@ -2104,8 +2503,9 @@ where
                             });
                         }
                         Err(ProtocolError::UnexpectedEof) | Err(ProtocolError::Io(_)) => {
-                            // Peer network connection dropped! Pause & persist durable checkpoints for resume.
                             worker_cancel.cancel();
+                            workers.abort_all();
+                            while workers.join_next().await.is_some() {}
                             let _ = send_pause_storage(&actor_tx).await;
                             let _ = transfer.fail("connection dropped before completion", true);
                             return Err(TransportError::TransferPaused {
@@ -2115,6 +2515,8 @@ where
                         }
                         Err(e) => {
                             worker_cancel.cancel();
+                            workers.abort_all();
+                            while workers.join_next().await.is_some() {}
                             let _ = send_cancel_storage(&actor_tx).await;
                             let _ = transfer.fail(e.to_string(), false);
                             return Err(TransportError::Protocol(e));
@@ -2122,16 +2524,86 @@ where
                     }
                 }
                 Some(joined) = workers.join_next(), if !workers.is_empty() => {
-                    last_activity = Instant::now();
                     match joined {
-                        Ok(Ok((fid, info))) => {
+                        Ok(Ok((fid, snap))) => {
+                            last_payload_progress = Instant::now();
+                            // Flush earlier chunk checkpoints before advancing completed_count so
+                            // progress snapshots preserve strict monotonic verified counts.
+                            while let Ok(prev_snap) = durable_progress_rx.try_recv() {
+                                emit_receiver_progress_snapshot(
+                                    codec,
+                                    &mut ctrl_send,
+                                    &progress_tx,
+                                    &dispatch,
+                                    transfer_id,
+                                    total_files,
+                                    completed_count,
+                                    total_size_bytes,
+                                    total_chunks,
+                                    started,
+                                    prev_snap,
+                                    true,
+                                )
+                                .await;
+                            }
                             completed_count = completed_count.saturating_add(1);
-                            finalized_results.push(info);
-                            info!(transfer_id = %transfer_id, file_id = %fid, completed = completed_count, total = total_files, "Verified and finalized file");
+                            // Withhold final-file wire `TransferProgress` until `FinalizeTransfer`
+                            // verifies whole-file BLAKE3 digests (prevents premature 100% progress before TransferFailure).
+                            emit_receiver_progress_snapshot(
+                                codec,
+                                &mut ctrl_send,
+                                &progress_tx,
+                                &dispatch,
+                                transfer_id,
+                                total_files,
+                                completed_count,
+                                total_size_bytes,
+                                total_chunks,
+                                started,
+                                snap,
+                                completed_count < total_files,
+                            )
+                            .await;
+                            info!(transfer_id = %transfer_id, file_id = %fid, completed = completed_count, total = total_files, "Verified staged file stream");
                         }
                         Ok(Err(err)) => {
+                            // Distinguish peer explicit QUIC cancel reset or buffered TransferCancel before pausing!
+                            let is_cancel_reset = matches!(
+                                &err,
+                                TransportError::StreamRead(quinn::ReadError::Reset(code))
+                                    if *code == quinn::VarInt::from_u32(QUIC_RESET_CANCELLED)
+                            );
+                            if is_cancel_reset {
+                                return execute_receiver_cancel(
+                                    &worker_cancel,
+                                    &mut workers,
+                                    &actor_tx,
+                                    &mut transfer,
+                                    transfer_id,
+                                    Some("Transfer cancelled by peer".to_string()),
+                                    codec,
+                                    &mut ctrl_send,
+                                    &mut ctrl_recv,
+                                )
+                                .await;
+                            }
+                            if let Some(cancel_reason) = probe_pending_transfer_cancel(codec, &mut ctrl_recv).await {
+                                return execute_receiver_cancel(
+                                    &worker_cancel,
+                                    &mut workers,
+                                    &actor_tx,
+                                    &mut transfer,
+                                    transfer_id,
+                                    cancel_reason,
+                                    codec,
+                                    &mut ctrl_send,
+                                    &mut ctrl_recv,
+                                )
+                                .await;
+                            }
                             worker_cancel.cancel();
                             workers.abort_all();
+                            while workers.join_next().await.is_some() {}
                             let retryable = is_retryable_transfer_error(&err);
                             let code = error_to_protocol_code(&err);
                             if retryable {
@@ -2154,17 +2626,33 @@ where
                         Err(_) => {
                             worker_cancel.cancel();
                             workers.abort_all();
+                            while workers.join_next().await.is_some() {}
                             let _ = send_pause_storage(&actor_tx).await;
                             return Err(TransportError::Cancelled);
                         }
                     }
                 }
                 uni_res = connection.accept_uni(), if workers.len() < max_streams => {
-                    last_activity = Instant::now();
                     let recv_stream = match uni_res {
                         Ok(s) => s,
                         Err(conn_err) => {
+                            if let Some(cancel_reason) = probe_pending_transfer_cancel(codec, &mut ctrl_recv).await {
+                                return execute_receiver_cancel(
+                                    &worker_cancel,
+                                    &mut workers,
+                                    &actor_tx,
+                                    &mut transfer,
+                                    transfer_id,
+                                    cancel_reason,
+                                    codec,
+                                    &mut ctrl_send,
+                                    &mut ctrl_recv,
+                                )
+                                .await;
+                            }
                             worker_cancel.cancel();
+                            workers.abort_all();
+                            while workers.join_next().await.is_some() {}
                             let _ = send_pause_storage(&actor_tx).await;
                             let _ = transfer.fail(conn_err.to_string(), true);
                             return Err(TransportError::Connection(conn_err));
@@ -2177,7 +2665,9 @@ where
                         .map_err(|_| TransportError::Cancelled)?;
                     let dispatch_c = Arc::clone(&dispatch);
                     let actor_c = actor_tx.clone();
+                    let budget_c = Arc::clone(&buffer_budget);
                     let cancel_c = worker_cancel.clone();
+                    let act_c = payload_activity_tx.clone();
                     workers.spawn(async move {
                         let _permit = permit;
                         receive_single_file_stream(
@@ -2188,7 +2678,9 @@ where
                             limits.control_message_timeout,
                             dispatch_c,
                             actor_c,
+                            budget_c,
                             cancel_c,
+                            act_c,
                         )
                         .await
                     });
@@ -2199,38 +2691,70 @@ where
     }
     .await;
 
-    terminal_result?;
-
-    // Drain any buffered progress notifications cleanly before terminal completion frame.
-    while let Ok(snap) = durable_progress_rx.try_recv() {
-        let _ = codec
-            .write_message(
-                &mut ctrl_send,
-                &ControlMessage::TransferProgress(TransferProgress {
-                    transfer_id,
-                    file_id: snap.file_id,
-                    verified_chunks: snap.file_verified_chunks,
-                    verified_bytes: snap.file_verified_bytes,
-                    total_transfer_verified_bytes: snap.total_verified_bytes,
-                }),
-            )
-            .await;
+    if let Err(err) = terminal_result {
+        drop(actor_tx);
+        let _ = actor_handle.await;
+        return Err(err);
     }
 
-    // All files verified individually -> finalize overall transfer manifest (verifies any skipped already-finalized files too).
+    // Drain any remaining durable progress updates locally without emitting wire TransferProgress
+    // before FinalizeTransfer verifies whole-file BLAKE3 hashes.
+    while let Ok(snap) = durable_progress_rx.try_recv() {
+        emit_receiver_progress_snapshot(
+            codec,
+            &mut ctrl_send,
+            &progress_tx,
+            &dispatch,
+            transfer_id,
+            total_files,
+            completed_count,
+            total_size_bytes,
+            total_chunks,
+            started,
+            snap,
+            false,
+        )
+        .await;
+    }
+
     let (fin_tx, fin_rx) = oneshot::channel();
     if actor_tx
         .send(StorageActorCmd::FinalizeTransfer { reply: fin_tx })
         .await
         .is_err()
     {
+        drop(actor_tx);
+        let _ = actor_handle.await;
         return Err(TransportError::Storage(StorageError::CommitFailed(
             "storage actor terminated unexpectedly before finalization".into(),
         )));
     }
-    let all_finalized = fin_rx.await.map_err(|_| {
-        TransportError::Storage(StorageError::CommitFailed("actor dropped".into()))
-    })??;
+    let all_finalized = match fin_rx.await {
+        Ok(Ok(files)) => files,
+        Ok(Err(storage_err)) => {
+            let err = TransportError::Storage(storage_err);
+            let retryable = is_retryable_transfer_error(&err);
+            let _ = transfer.fail(err.to_string(), retryable);
+            let fail = ControlMessage::TransferFailure(TransferFailure {
+                transfer_id,
+                file_id: None,
+                code: error_to_protocol_code(&err),
+                retryable,
+                message: truncate_diagnostic(&err.to_string()),
+            });
+            send_terminal_control_message(codec, &mut ctrl_send, &fail).await;
+            drop(actor_tx);
+            let _ = actor_handle.await;
+            return Err(err);
+        }
+        Err(_) => {
+            drop(actor_tx);
+            let _ = actor_handle.await;
+            return Err(TransportError::Storage(StorageError::CommitFailed(
+                "actor dropped".into(),
+            )));
+        }
+    };
 
     drop(actor_tx);
     let _ = actor_handle.await;
@@ -2260,6 +2784,99 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn execute_receiver_cancel(
+    worker_cancel: &ShutdownSignal,
+    workers: &mut JoinSet<Result<(FileId, DurableProgressSnapshot), TransportError>>,
+    actor_tx: &mpsc::Sender<StorageActorCmd>,
+    transfer: &mut Transfer,
+    transfer_id: TransferId,
+    reason: Option<String>,
+    codec: &FrameCodec,
+    ctrl_send: &mut quinn::SendStream,
+    ctrl_recv: &mut quinn::RecvStream,
+) -> Result<(), TransportError> {
+    worker_cancel.cancel();
+    workers.abort_all();
+    while workers.join_next().await.is_some() {}
+    let _ = send_cancel_storage(actor_tx).await;
+    let _ = transfer.cancel(reason.clone());
+    let ack_cancel = ControlMessage::TransferCancel(TransferCancel {
+        transfer_id,
+        reason,
+    });
+    send_terminal_and_drain(codec, ctrl_send, ctrl_recv, &ack_cancel).await;
+    Err(TransportError::Cancelled)
+}
+
+async fn probe_pending_transfer_cancel(
+    codec: &FrameCodec,
+    ctrl_recv: &mut quinn::RecvStream,
+) -> Option<Option<String>> {
+    match tokio::time::timeout(Duration::from_millis(25), codec.read_message(ctrl_recv)).await {
+        Ok(Ok(ControlMessage::TransferCancel(c))) => Some(c.reason),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn emit_receiver_progress_snapshot(
+    codec: &FrameCodec,
+    ctrl_send: &mut quinn::SendStream,
+    progress_tx: &Option<mpsc::Sender<TransferProgressEvent>>,
+    dispatch: &Arc<Mutex<HashMap<FileId, FileDispatchState>>>,
+    transfer_id: TransferId,
+    total_files: u32,
+    completed_count: u32,
+    total_size_bytes: u64,
+    total_chunks: u64,
+    started: Instant,
+    snap: DurableProgressSnapshot,
+    send_wire: bool,
+) {
+    if send_wire {
+        let _ = codec
+            .write_message(
+                ctrl_send,
+                &ControlMessage::TransferProgress(TransferProgress {
+                    transfer_id,
+                    file_id: snap.file_id,
+                    verified_chunks: snap.file_verified_chunks,
+                    verified_bytes: snap.file_verified_bytes,
+                    total_transfer_verified_bytes: snap.total_verified_bytes,
+                }),
+            )
+            .await;
+    }
+    if let Some(ptx) = progress_tx {
+        let (fname, fsize) = {
+            let guard = dispatch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.get(&snap.file_id).map_or_else(
+                || (String::new(), 0),
+                |d| (d.filename.clone(), d.size_bytes),
+            )
+        };
+        let _ = ptx.try_send(TransferProgressEvent {
+            transfer_id,
+            file_id: snap.file_id,
+            filename: fname,
+            total_files,
+            completed_files: completed_count,
+            file_verified_bytes: snap.file_verified_bytes,
+            file_size_bytes: fsize,
+            overall: ProgressMetrics {
+                verified_bytes: snap.total_verified_bytes,
+                total_bytes: total_size_bytes,
+                verified_chunks: snap.total_verified_chunks,
+                total_chunks,
+                elapsed: started.elapsed(),
+            },
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn receive_single_file_stream(
     mut recv: quinn::RecvStream,
     expected_transfer_id: TransferId,
@@ -2268,8 +2885,10 @@ async fn receive_single_file_stream(
     header_timeout: Duration,
     dispatch: Arc<Mutex<HashMap<FileId, FileDispatchState>>>,
     actor_tx: mpsc::Sender<StorageActorCmd>,
+    buffer_budget: Arc<ChunkBufferBudget>,
     cancel: ShutdownSignal,
-) -> Result<(FileId, FinalizedFileInfo), TransportError> {
+    payload_activity_tx: mpsc::Sender<()>,
+) -> Result<(FileId, DurableProgressSnapshot), TransportError> {
     let hdr = tokio::time::timeout(header_timeout, FileStreamHeader::read_from(&mut recv))
         .await
         .map_err(|_| TransportError::SessionTimeout {
@@ -2327,7 +2946,6 @@ async fn receive_single_file_stream(
         (slot.geometry, slot.initial_bitmap.clone())
     };
 
-    // Guard ensuring slot reverts to Pending if interrupted before FinalizeFile succeeds.
     struct SlotGuard {
         file_id: FileId,
         dispatch: Arc<Mutex<HashMap<FileId, FileDispatchState>>>,
@@ -2354,31 +2972,8 @@ async fn receive_single_file_stream(
         completed: false,
     };
 
-    // Ping-pong 2 buffers of max chunk_size_bytes so network read overlaps with storage actor write
-    // while strictly bounding memory per stream to <= 2 * chunk_size_bytes!
-    let (recycle_tx, mut recycle_rx) = mpsc::channel::<Vec<u8>>(2);
-    let alloc_cap = (expected_chunk_size as usize).min(geom.file_size_bytes().max(1) as usize);
-    let _ = recycle_tx.try_send(vec![0u8; alloc_cap]);
-    let _ = recycle_tx.try_send(vec![0u8; alloc_cap]);
-
-    let mut last_chunk_index: Option<u64> = None;
-    let mut received_chunks: u64 = 0;
-    let mut inflight_replies: Vec<oneshot::Receiver<Result<(), StorageError>>> = Vec::new();
-
-    loop {
-        if cancel.is_cancelled() {
-            let _ = recv.stop(0u32.into());
-            return Err(TransportError::Cancelled);
-        }
-
-        let Some(mut buf) = (tokio::select! {
-            () = wait_cancelled(&cancel) => None,
-            b = recycle_rx.recv() => b,
-        }) else {
-            let _ = recv.stop(0u32.into());
-            return Err(TransportError::Cancelled);
-        };
-
+    if geom.chunk_count() == 0 {
+        let mut empty_scratch = Vec::new();
         let item = tokio::select! {
             () = wait_cancelled(&cancel) => {
                 let _ = recv.stop(0u32.into());
@@ -2389,84 +2984,158 @@ async fn receive_single_file_stream(
                 expected_transfer_id,
                 file_id,
                 &geom,
-                last_chunk_index,
-                &mut buf,
+                None,
+                &mut empty_scratch,
             ) => res?,
         };
-
         match item {
-            StreamFrameItem::Chunk(ch) => {
-                if initial_bitmap.get(ch.chunk_index)? {
-                    let _ = recv.stop(0u32.into());
-                    return Err(TransportError::Protocol(ProtocolError::DuplicateChunk(
-                        ch.chunk_index,
-                    )));
-                }
-                last_chunk_index = Some(ch.chunk_index);
-                received_chunks += 1;
-
-                // Drain any completed previous write replies eagerly to surface storage errors fast.
-                let mut i = 0;
-                while i < inflight_replies.len() {
-                    match inflight_replies[i].try_recv() {
-                        Ok(Ok(())) => {
-                            inflight_replies.remove(i);
-                        }
-                        Ok(Err(err)) => {
-                            let _ = recv.stop(0u32.into());
-                            return Err(TransportError::Storage(err));
-                        }
-                        Err(oneshot::error::TryRecvError::Empty) => i += 1,
-                        Err(oneshot::error::TryRecvError::Closed) => {
-                            return Err(TransportError::Cancelled);
-                        }
-                    }
-                }
-
-                let (reply_tx, reply_rx) = oneshot::channel();
-                inflight_replies.push(reply_rx);
-                if actor_tx
-                    .send(StorageActorCmd::WriteChunk {
-                        file_id,
-                        chunk_index: ch.chunk_index,
-                        offset_bytes: ch.offset_bytes,
-                        chunk_blake3: ch.chunk_blake3,
-                        payload: buf,
-                        recycle_tx: recycle_tx.clone(),
-                        reply: reply_tx,
-                    })
-                    .await
-                    .is_err()
-                {
-                    return Err(TransportError::Cancelled);
-                }
+            StreamFrameItem::End(trailer) if trailer.chunks_sent == 0 => {
+                let _ = payload_activity_tx.try_send(());
             }
             StreamFrameItem::End(trailer) => {
-                if trailer.chunks_sent != received_chunks {
-                    return Err(TransportError::Protocol(ProtocolError::TruncatedStream(
-                        format!(
-                            "StreamTrailer chunks_sent ({}) != received ({received_chunks})",
-                            trailer.chunks_sent
-                        ),
-                    )));
-                }
-                break;
+                return Err(TransportError::Protocol(ProtocolError::TruncatedStream(
+                    format!(
+                        "empty file trailer chunks_sent={} != 0",
+                        trailer.chunks_sent
+                    ),
+                )));
+            }
+            StreamFrameItem::Chunk(ch) => {
+                return Err(TransportError::Protocol(ProtocolError::UnexpectedChunk {
+                    chunk_index: ch.chunk_index,
+                    reason: "received unexpected chunk for 0-byte empty file".to_string(),
+                }));
             }
         }
-    }
+    } else {
+        let alloc_cap = (expected_chunk_size as usize).min(geom.file_size_bytes().max(1) as usize);
+        let lease1 = match buffer_budget.acquire(alloc_cap, &cancel).await {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = recv.stop(0u32.into());
+                return Err(e);
+            }
+        };
+        let opt_lease2 = buffer_budget.try_acquire(alloc_cap);
+        let cap_count = if opt_lease2.is_some() { 2 } else { 1 };
 
-    // Await all queued chunk writes before finalizing file
-    for reply_rx in inflight_replies {
-        match reply_rx.await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => return Err(TransportError::Storage(err)),
-            Err(_) => return Err(TransportError::Cancelled),
+        let (recycle_tx, mut recycle_rx) = mpsc::channel::<BudgetedChunkBuf>(cap_count);
+        let _ = recycle_tx.try_send(BudgetedChunkBuf::new(alloc_cap, lease1));
+        if let Some(lease2) = opt_lease2 {
+            let _ = recycle_tx.try_send(BudgetedChunkBuf::new(alloc_cap, lease2));
+        }
+
+        let mut last_chunk_index: Option<u64> = None;
+        let mut received_chunks: u64 = 0;
+        let mut inflight_replies: Vec<oneshot::Receiver<Result<(), StorageError>>> = Vec::new();
+
+        loop {
+            if cancel.is_cancelled() {
+                let _ = recv.stop(0u32.into());
+                return Err(TransportError::Cancelled);
+            }
+
+            let Some(mut buf) = (tokio::select! {
+                () = wait_cancelled(&cancel) => None,
+                b = recycle_rx.recv() => b,
+            }) else {
+                let _ = recv.stop(0u32.into());
+                return Err(TransportError::Cancelled);
+            };
+
+            let item = tokio::select! {
+                () = wait_cancelled(&cancel) => {
+                    let _ = recv.stop(0u32.into());
+                    return Err(TransportError::Cancelled);
+                }
+                res = read_stream_frame_into(
+                    &mut recv,
+                    expected_transfer_id,
+                    file_id,
+                    &geom,
+                    last_chunk_index,
+                    &mut buf.data,
+                ) => res?,
+            };
+
+            match item {
+                StreamFrameItem::Chunk(ch) => {
+                    if initial_bitmap.get(ch.chunk_index)? {
+                        let _ = recv.stop(0u32.into());
+                        return Err(TransportError::Protocol(ProtocolError::DuplicateChunk(
+                            ch.chunk_index,
+                        )));
+                    }
+                    let _ = payload_activity_tx.try_send(());
+                    last_chunk_index = Some(ch.chunk_index);
+                    received_chunks += 1;
+
+                    let mut i = 0;
+                    while i < inflight_replies.len() {
+                        match inflight_replies[i].try_recv() {
+                            Ok(Ok(())) => {
+                                inflight_replies.remove(i);
+                            }
+                            Ok(Err(err)) => {
+                                let _ = recv.stop(0u32.into());
+                                return Err(TransportError::Storage(err));
+                            }
+                            Err(oneshot::error::TryRecvError::Empty) => i += 1,
+                            Err(oneshot::error::TryRecvError::Closed) => {
+                                return Err(TransportError::Cancelled);
+                            }
+                        }
+                    }
+
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    inflight_replies.push(reply_rx);
+                    if actor_tx
+                        .send(StorageActorCmd::WriteChunk {
+                            file_id,
+                            chunk_index: ch.chunk_index,
+                            offset_bytes: ch.offset_bytes,
+                            chunk_blake3: ch.chunk_blake3,
+                            payload: buf,
+                            recycle_tx: recycle_tx.clone(),
+                            reply: reply_tx,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return Err(TransportError::Cancelled);
+                    }
+                }
+                StreamFrameItem::End(trailer) => {
+                    drop(buf);
+                    if trailer.chunks_sent != received_chunks {
+                        return Err(TransportError::Protocol(ProtocolError::TruncatedStream(
+                            format!(
+                                "StreamTrailer chunks_sent ({}) != received ({received_chunks})",
+                                trailer.chunks_sent
+                            ),
+                        )));
+                    }
+                    let _ = payload_activity_tx.try_send(());
+                    break;
+                }
+            }
+        }
+
+        drop(recycle_tx);
+        drop(recycle_rx);
+
+        for reply_rx in inflight_replies {
+            match reply_rx.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return Err(TransportError::Storage(err)),
+                Err(_) => return Err(TransportError::Cancelled),
+            }
         }
     }
 
     let (fin_tx, fin_rx) = oneshot::channel();
     if actor_tx
-        .send(StorageActorCmd::FinalizeFile {
+        .send(StorageActorCmd::FinishFile {
             file_id,
             reply: fin_tx,
         })
@@ -2475,7 +3144,7 @@ async fn receive_single_file_stream(
     {
         return Err(TransportError::Cancelled);
     }
-    let finalized = fin_rx.await.map_err(|_| TransportError::Cancelled)??;
+    let final_snap = fin_rx.await.map_err(|_| TransportError::Cancelled)??;
 
     slot_guard.completed = true;
     {
@@ -2487,13 +3156,14 @@ async fn receive_single_file_stream(
         }
     }
 
-    Ok((file_id, finalized))
+    Ok((file_id, final_snap))
 }
 
 fn run_storage_actor(
     mut session: TransferStorageSession,
     cmd_rx: &mut mpsc::Receiver<StorageActorCmd>,
     progress_tx: mpsc::Sender<DurableProgressSnapshot>,
+    payload_activity_tx: mpsc::Sender<()>,
 ) {
     while let Some(cmd) = cmd_rx.blocking_recv() {
         match cmd {
@@ -2511,15 +3181,17 @@ fn run_storage_actor(
                     chunk_index,
                     offset_bytes,
                     chunk_blake3,
-                    &payload,
+                    &payload.data,
                 );
                 let _ = recycle_tx.try_send(payload);
                 match res {
                     Ok(Some(snap)) => {
+                        let _ = payload_activity_tx.try_send(());
                         let _ = progress_tx.try_send(snap);
                         let _ = reply.send(Ok(()));
                     }
                     Ok(None) => {
+                        let _ = payload_activity_tx.try_send(());
                         let _ = reply.send(Ok(()));
                     }
                     Err(e) => {
@@ -2527,12 +3199,11 @@ fn run_storage_actor(
                     }
                 }
             }
-            StorageActorCmd::FinalizeFile { file_id, reply } => {
-                let res = session.verify_and_finalize_file(file_id);
+            StorageActorCmd::FinishFile { file_id, reply } => {
+                let _ = payload_activity_tx.try_send(());
+                let res = session.commit_checkpoint(file_id);
                 if res.is_ok() {
-                    if let Ok(snap) = session.commit_checkpoint(file_id) {
-                        let _ = progress_tx.try_send(snap);
-                    }
+                    let _ = payload_activity_tx.try_send(());
                 }
                 let _ = reply.send(res);
             }
@@ -2554,7 +3225,6 @@ fn run_storage_actor(
         }
     }
 
-    // Channel dropped abruptly -> preserve any committed checkpoints safely.
     let _ = session.pause_and_persist();
 }
 

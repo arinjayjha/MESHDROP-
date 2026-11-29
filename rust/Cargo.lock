@@ -643,6 +643,7 @@ name = "meshdrop-transport"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "ciborium",
  "meshdrop-core",
  "meshdrop-protocol",
  "meshdrop-storage",

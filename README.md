@@ -4,7 +4,7 @@
 
 MeshDrop is an open-source, peer-to-peer file-sharing application that transfers files directly between nearby devices over the local network without uploading them to a central cloud service.
 
-> **Project Status:** Phase 2 Complete (Production File-Transfer Engine Ready for Phase 3 Approval) — Peer-to-peer chunked multi-file transfers over QUIC + TLS 1.3 mTLS (`Protocol v1.1`) with per-chunk and whole-file BLAKE3 verification, `#![forbid(unsafe_code)]` handle-relative storage safety (`cap-std` + `fs4`), batched durability checkpoints, non-overwriting atomic commits, cross-process pause/resume (`meshdrop-cli`), and release-mode empirical performance tuning (`<= 16 MB` peak RAM on 1 GB transfers). Phase 3 (QR Pairing & Trust Store) begins upon explicit approval.
+> **Project Status:** Phase 2.1 Stabilized (Hardened File-Transfer Engine Ready for Phase 3 Approval) — Peer-to-peer chunked multi-file transfers over QUIC + TLS 1.3 mTLS (`Protocol v1.1`) with per-chunk and whole-file BLAKE3 verification, `#![forbid(unsafe_code)]` handle-relative storage safety (`cap-std` + `fs4`), positional MAC-authenticated chunk index sidecars (`.chunks.idx`), transactional multi-file finalization & crash recovery, ordered cancellation handshake, `ChunkBufferBudget` (`32 MiB` global cap) + bounded QUIC windows, and cross-process pause/resume (`meshdrop-cli`). Phase 3 (SPKI Identity, QR Pairing & Dynamic Trust Store; see [ADR-0008](docs/decisions/ADR-0008-phase3-identity-spki-and-dynamic-trust-store.md)) begins upon explicit approval.
 
 ---
 
@@ -18,12 +18,12 @@ Most convenient cross-device file-sharing tools either route data through remote
 
 ## Features
 
-### Implemented (Phase 1–2)
-- Encrypted QUIC transport (`quinn`) with mandatory TLS 1.3 mutual authentication (`rustls`, ALPN `meshdrop/1`) and X.509 BLAKE3 fingerprint pinning
-- Deterministic `MDCO-v1` offer digests, `Transfer` state machine, and explicit capability negotiation (`Protocol v1.0` control + `v1.1` data plane)
-- Chunked unidirectional QUIC file streams (`MDF1`/`MDC1`/`MDE1`), bounded concurrency (up to `4` parallel file streams), and `O(1)` double-buffered chunk pipelines
-- Handle-relative, symlink/junction-safe `meshdrop-storage` engine (`cap-std` + `fs4`), batched `sync_all()` + BLAKE3-verified `manifest.cbor` durability, and non-overwriting atomic commits (`file (1).ext`)
-- Full pause, abrupt-disconnect, and process-restart resume using receiver verified-chunk bitmaps and `SenderStateStore` (`<transfer_id>.sender.cbor`)
+### Implemented (Phase 1–2.1)
+- Encrypted QUIC transport (`quinn`, bounded `4 MiB` stream / `16 MiB` connection windows) with mandatory TLS 1.3 mutual authentication (`rustls`, ALPN `meshdrop/1`) and X.509 certificate fingerprint pinning
+- Deterministic `MDCO-v1` offer digests, `Transfer` state machine, strict control message validation (`TransferOffer`, `TransferProgress`, `TransferResumeRequest`, `TransferResumeResponse`), and explicit capability negotiation (`Protocol v1.0` control + `v1.1` data plane)
+- Chunked unidirectional QUIC file streams (`MDF1`/`MDC1`/`MDE1`), bounded concurrency (up to `4` parallel file streams), global `ChunkBufferBudget` (`32 MiB` shared across transfers & storage queues), payload-only inactivity timeout tracking, and ordered control-before-reset cancellation (`QUIC_RESET_CANCELLED`)
+- Handle-relative, symlink/junction-safe `meshdrop-storage` engine (`cap-std` + `fs4` + Win32 `FILE_FLAG_OPEN_REPARSE_POINT`), compact `manifest.cbor` + `O(1)`-memory `MDCI v1` `.chunks.idx` sidecars supporting full `64 GiB`/`256 GiB` transfers, atomic staging quota reservations (`QuotaCoordinator`), transactional multi-file `finalize_transfer()` with pre-commit intent, and non-overwriting commits (`file (1).ext` <= `255` UTF-8 bytes)
+- Full pause, abrupt-disconnect, crash-recovery, and process-restart resume using receiver verified-chunk bitmaps and handle-pinned `SenderStateStore` (`<transfer_id>.sender.cbor`)
 - Standalone `meshdrop-cli` (`keygen`, `receive`, `send --file ...`, `resume --transfer-id ...`) with live progress/throughput/ETA reporting and Ctrl+C clean pause
 
 ### Planned (Phases 3–9)

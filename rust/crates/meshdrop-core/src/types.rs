@@ -19,6 +19,9 @@ pub const MAX_LABEL_LEN: usize = 64;
 /// Maximum UTF-8 byte length allowed for an offered relative file path.
 pub const MAX_RELATIVE_PATH_LEN: usize = 512;
 
+/// Maximum UTF-8 byte length allowed for any single path segment / filename (`NAME_MAX` / NTFS safety).
+pub const MAX_FILENAME_SEGMENT_BYTES: usize = 255;
+
 /// Maximum files allowed in a single offer.
 pub const MAX_FILES_PER_OFFER: usize = 1_024;
 
@@ -633,6 +636,11 @@ fn validate_segment(segment: &str) -> Result<(), CoreError> {
             "relative_path contains invalid segment '{segment}'"
         )));
     }
+    if segment.len() > MAX_FILENAME_SEGMENT_BYTES {
+        return Err(CoreError::InvalidFileMetadata(format!(
+            "relative_path segment exceeds maximum length of {MAX_FILENAME_SEGMENT_BYTES} bytes"
+        )));
+    }
     if segment.starts_with(' ') || segment.ends_with(' ') || segment.ends_with('.') {
         return Err(CoreError::InvalidFileMetadata(format!(
             "relative_path segment '{segment}' has leading space or trailing dot/space"
@@ -822,6 +830,13 @@ mod tests {
                 "expected '{bad}' to be rejected"
             );
         }
+
+        let max_valid = "a".repeat(MAX_FILENAME_SEGMENT_BYTES);
+        assert!(validate_flat_filename(&max_valid).is_ok());
+        let too_long = "a".repeat(MAX_FILENAME_SEGMENT_BYTES + 1);
+        assert!(validate_flat_filename(&too_long).is_err());
+        assert!(validate_relative_path(&format!("dir/{max_valid}")).is_ok());
+        assert!(validate_relative_path(&format!("dir/{too_long}")).is_err());
     }
 
     #[test]

@@ -202,6 +202,135 @@ mod tests {
             dirty_bitmap.validate(),
             Err(ProtocolError::Core(CoreError::InvalidBitmap(_)))
         ));
+
+        // Out-of-range file_id and status vs verified_bytes mismatch rejected
+        let bad_file_id_resp = TransferResumeResponse {
+            transfer_id: tid,
+            canonical_offer_digest: [0x11; 32],
+            resumable: true,
+            chunk_size_bytes: Some(65_536),
+            files: vec![FileResumeState {
+                file_id: FileId::new(9),
+                chunk_count: 1,
+                verified_bitmap: vec![0x00],
+                verified_bytes: 0,
+                status: FileResumeStatus::Pending,
+            }],
+            reason: None,
+        };
+        assert!(matches!(
+            bad_file_id_resp.validate(),
+            Err(ProtocolError::InvalidMessage(_))
+        ));
+
+        let bad_status_resp = TransferResumeResponse {
+            transfer_id: tid,
+            canonical_offer_digest: [0x11; 32],
+            resumable: true,
+            chunk_size_bytes: Some(65_536),
+            files: vec![FileResumeState {
+                file_id: FileId::new(0),
+                chunk_count: 1,
+                verified_bitmap: vec![0x01],
+                verified_bytes: 65_536,
+                status: FileResumeStatus::Pending,
+            }],
+            reason: None,
+        };
+        assert!(matches!(
+            bad_status_resp.validate(),
+            Err(ProtocolError::InvalidMessage(_))
+        ));
+    }
+
+    #[test]
+    fn progress_and_resume_request_validation_rejects_malformed_fields() {
+        let tid = TransferId::from_bytes([7u8; 16]);
+        let sender = DeviceId::from_bytes([1u8; 32]);
+
+        // Bad TransferResumeRequest: v1.0, zero transfer_id, zero digest
+        assert!(TransferResumeRequest {
+            transfer_id: tid,
+            sender_device_id: sender,
+            canonical_offer_digest: [0x42; 32],
+            protocol_version: ProtocolVersion::V1_0,
+        }
+        .validate()
+        .is_err());
+        assert!(TransferResumeRequest {
+            transfer_id: TransferId::from_bytes([0u8; 16]),
+            sender_device_id: sender,
+            canonical_offer_digest: [0x42; 32],
+            protocol_version: ProtocolVersion::V1_1,
+        }
+        .validate()
+        .is_err());
+        assert!(TransferResumeRequest {
+            transfer_id: tid,
+            sender_device_id: sender,
+            canonical_offer_digest: [0u8; 32],
+            protocol_version: ProtocolVersion::V1_1,
+        }
+        .validate()
+        .is_err());
+
+        // Bad TransferProgress cases
+        let invalid_cases = [
+            // file_id out of bounds
+            TransferProgress {
+                transfer_id: tid,
+                file_id: FileId::new(MAX_FILES_PER_OFFER as u32),
+                verified_chunks: 1,
+                verified_bytes: 65_536,
+                total_transfer_verified_bytes: 65_536,
+            },
+            // per-file bytes > transfer total
+            TransferProgress {
+                transfer_id: tid,
+                file_id: FileId::new(0),
+                verified_chunks: 1,
+                verified_bytes: 65_536,
+                total_transfer_verified_bytes: 32_768,
+            },
+            // zero chunks with non-zero bytes
+            TransferProgress {
+                transfer_id: tid,
+                file_id: FileId::new(0),
+                verified_chunks: 0,
+                verified_bytes: 100,
+                total_transfer_verified_bytes: 100,
+            },
+            // non-zero chunks with zero bytes
+            TransferProgress {
+                transfer_id: tid,
+                file_id: FileId::new(0),
+                verified_chunks: 1,
+                verified_bytes: 0,
+                total_transfer_verified_bytes: 0,
+            },
+            // bytes too small for 3 chunks (first 2 must be >= 64 KiB each = 131_072)
+            TransferProgress {
+                transfer_id: tid,
+                file_id: FileId::new(0),
+                verified_chunks: 3,
+                verified_bytes: 100_000,
+                total_transfer_verified_bytes: 100_000,
+            },
+            // bytes too large for 1 chunk (> 4 MiB)
+            TransferProgress {
+                transfer_id: tid,
+                file_id: FileId::new(0),
+                verified_chunks: 1,
+                verified_bytes: 5 * 1024 * 1024,
+                total_transfer_verified_bytes: 5 * 1024 * 1024,
+            },
+        ];
+        for bad in invalid_cases {
+            assert!(
+                ControlMessage::TransferProgress(bad).validate().is_err(),
+                "expected invalid TransferProgress {bad:?} to fail validation"
+            );
+        }
     }
 
     #[tokio::test]

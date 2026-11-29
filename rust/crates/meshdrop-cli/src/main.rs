@@ -748,6 +748,7 @@ async fn run_send_files(args: SendFilesArgs) -> Result<(), String> {
             .clamp(1, MAX_CONCURRENT_DATA_STREAMS),
         limits: SessionLimits::default(),
         sender_state_dir: Some(args.state_dir.clone()),
+        buffer_budget: None,
     };
 
     let files = args.files;
@@ -819,6 +820,7 @@ async fn run_resume(args: ResumeArgs) -> Result<(), String> {
             .clamp(1, MAX_CONCURRENT_DATA_STREAMS),
         limits: SessionLimits::default(),
         sender_state_dir: Some(args.state_dir.clone()),
+        buffer_budget: None,
     };
 
     execute_sender_cli_session(

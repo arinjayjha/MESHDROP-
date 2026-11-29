@@ -26,5 +26,6 @@ pub use types::{
     canonical_file_entries, canonical_offer_bytes, canonical_offer_digest, encode_hex,
     portable_collision_key, serde_bytes_compact, validate_flat_filename, validate_relative_path,
     CanonicalFileEntry, DeviceId, DeviceInfo, FileMetadata, ProtocolVersion, TransferId,
-    CANONICAL_OFFER_DOMAIN_V1, MAX_FILES_PER_OFFER,
+    CANONICAL_OFFER_DOMAIN_V1, MAX_FILENAME_SEGMENT_BYTES, MAX_FILES_PER_OFFER,
+    MAX_RELATIVE_PATH_LEN,
 };

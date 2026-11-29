@@ -35,5 +35,15 @@ Phase 1.6 froze the control protocol (`MDCO-v1`), capability negotiation, and `T
 ## Consequences
 
 - Cross-platform filesystem containment, pause/resume, and bounded memory hold cleanly under `#![forbid(unsafe_code)]`.
-- Phase 2 requires flat filenames (`validate_flat_filename`) and `FileMetadata.blake3_hash = Some(...)`; directory-tree transfers remain explicitly deferred beyond Phase 2.
-- All Phase 3 pairing, trust-store, and Android UniFFI work will build directly on `MeshDropServer::bind_phase2` / `serve_transfers`, `MeshDropClient::bind_phase2`, `StorageManager`, and `SenderStateStore`.
+- Phase 2 / 2.1 requires flat filenames (`MAX_FILENAME_SEGMENT_BYTES = 255` via `validate_flat_filename`) and `FileMetadata.blake3_hash = Some(...)`; directory-tree transfers remain explicitly deferred beyond Phase 2.
+- All Phase 3 pairing, trust-store, and Android UniFFI work will build directly on `MeshDropServer::{bind_phase2, bind_with_limits_and_budget, serve_transfers}`, `MeshDropClient::{bind_phase2, bind_phase2_with_budget}`, `StorageManager`, `SenderStateStore`, and [`ADR-0008`](./ADR-0008-phase3-identity-spki-and-dynamic-trust-store.md).
+
+## Phase 2.1 Stabilization Addendum (`2026-11-29`)
+
+Phase 2.1 preserved the binary framing (`MDF1`/`MDC1`/`MDE1`), handle-relative `cap-std` + `fs4` design, and `spawn_blocking` actor model above while hardening five production invariants discovered under audit:
+
+1. **Positional Chunk Index Sidecar (`.chunks.idx`):** Moved per-chunk BLAKE3 digests out of CBOR `manifest.cbor` into `file_NNNN.chunks.idx` (`MDCI v1` fixed `49 B` entries with `16 B` binding MACs), ensuring `manifest.cbor` stays `<= 2 MiB` across full `64 GiB` files and `256 GiB` transfers.
+2. **Global Memory & QUIC Window Cap:** Shared `ChunkBufferBudget` (`32 MiB` default, RAII `BufferLease`) bounds buffers across concurrent transfers and actor queues alongside `quinn` windows (`4 MiB` stream, `16 MiB` receive/send, `8` uni / `4` bidi streams).
+3. **Ordered Cancel & Transactional Bundle Commit:** Two-stage `stop_reading` -> `TransferCancel` -> bounded ack -> `QUIC_RESET_CANCELLED` paired with deferred `FinalizeTransfer` promotion prevents stranded files on cancellation and multi-file crash duplicate renames.
+4. **Admission Tier Isolation & Payload-Only Inactivity Clock:** `max_pending_approvals` (`8`) precedes approval (`QuotaCoordinator` + `PendingQuotaGuard` reserve disk budgets atomically); `max_active_transfers` (`4`) follows approval; `Ping`/`Pong` echoes do not extend `transfer_inactivity_timeout`.
+5. **Phase 3 Identity Separation:** SPKI `DeviceId` migration and dynamic `TrustStore` architecture are frozen separately in [`ADR-0008`](./ADR-0008-phase3-identity-spki-and-dynamic-trust-store.md).

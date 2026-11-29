@@ -69,7 +69,7 @@ Phase 2 peers advertise `PeerCapabilities::phase2_default()` (`supported_version
 ---
 
 ### 4. Implemented Control Messages & Error Codes
-- **`ControlMessage` variants:** `ClientHello`, `ServerHello`, `TransferOffer`, `TransferAccept`, `TransferReject`, `TransferResumeRequest`, `TransferResumeResponse`, `TransferProgress`, `TransferPause`, `TransferCancel`, `TransferComplete`, `TransferFailure`, `Ping`, `Pong`, `Error` (`ProtocolErrorMessage`).
+- **`ControlMessage` variants:** `ClientHello`, `ServerHello`, `TransferOffer`, `TransferAccept`, `TransferReject`, `TransferResumeRequest`, `TransferResumeResponse`, `TransferProgress`, `TransferPause`, `TransferCancel`, `TransferComplete`, `TransferFailure`, `Ping`, `Pong`, `Error` (`ProtocolErrorMessage`). Every control message validates invariants on both encoding and decoding (`ControlMessage::validate()`, including `TransferResumeRequest::validate()`, `TransferProgress::validate()`, and `TransferResumeResponse::validate()`).
 - **`ProtocolErrorCode` variants:** `VersionMismatch`, `UnsupportedCapability`, `IncompatibleConfig`, `UnexpectedMessage`, `InvalidMetadata`, `FrameTooLarge`, `MalformedMessage`, `IdentityMismatch`, `ResourceExhausted`, `SessionTimeout`, `DigestMismatch`, `ChunkGeometryError`, `ResumeRejected`, `StorageError`, `TransferCancelled`, `InternalError`.
 
 ---
@@ -78,7 +78,9 @@ Phase 2 peers advertise `PeerCapabilities::phase2_default()` (`supported_version
 
 ### 5. QUIC Stream Architecture
 - **1 Bidirectional Control Stream (`open_bi`):** Handshake, `TransferOffer`/`TransferAccept` (locking exact `chunk_size_bytes`) or `TransferResumeRequest`/`TransferResumeResponse`, periodic `TransferProgress` durability checkpoints, `TransferPause`, `TransferCancel`, `TransferComplete`, and `TransferFailure`.
-- **Up to 4 Concurrent Unidirectional Data Streams per Transfer (`open_uni`):** One unidirectional stream per incomplete file (`FileId`) avoiding inter-file head-of-line blocking while bounded to prevent flash/disk thrashing.
+  - **Ordered Cancellation & Pause Handshake (`Phase 2.1`):** Before resetting unidirectional streams (`QUIC_RESET_CANCELLED = 0x4D44_4358` or `QUIC_RESET_PAUSED = 0x4D44_505A`), the cancelling peer stops local disk reads (`stop_reading`), writes `TransferCancel`/`TransferPause`, calls `finish()`, and waits up to `CONTROL_ACK_TIMEOUT` (`2s`) for peer terminal acknowledgement (`TransferCancel`/`TransferPause` or `TransferComplete`), ensuring deterministic mutual state agreement without `Paused` drift.
+  - **Liveness vs. Inactivity Clock:** Control `Ping`/`Pong` frames continue to be echoed for link liveness but do **not** extend `transfer_inactivity_timeout` (`30s` default); only validated data-plane chunks and durable storage checkpoints advance the inactivity clock.
+- **Up to 4 Concurrent Unidirectional Data Streams per Transfer (`open_uni`):** One unidirectional stream per incomplete file (`FileId`) avoiding inter-file head-of-line blocking while bounded (`max_concurrent_uni_streams = 8`, `stream_receive_window = 4 MiB`, `receive_window = 16 MiB`, `send_window = 16 MiB`) to prevent flash/disk thrashing and QUIC buffer exhaustion.
 
 ### 6. Exact Binary Data-Plane Layout (Big-Endian / Network Byte Order)
 
@@ -116,4 +118,5 @@ Phase 2 peers advertise `PeerCapabilities::phase2_default()` (`supported_version
 - Chunks within a file stream **must arrive in strictly increasing `chunk_index` order** (`prev < next`). Out-of-order backwards indices and already-verified indices (either within the current stream or persisted from an earlier session's bitmap) are rejected as `UnexpectedChunk` / `DuplicateChunk`.
 - Gaps are permitted where intermediate chunks were already verified and reported set in `TransferResumeResponse.files[i].verified_bitmap` (LSB-first bitset capped at `1 MiB` per file / `2 MiB` aggregate per resume response, unused trailing bits required to be `0`).
 - Resume binding requires authenticated TLS `DeviceId`, `transfer_id`, AND `canonical_offer_digest` (`MDCO-v1`) match; mismatched digests or missing/corrupt receiver manifests cause `TransferResumeResponse { resumable: false, .. }`.
-- Phase 2 data transfers require `FileMetadata.blake3_hash = Some(...)` on every offered file; `TransferComplete` is emitted **only** after all files pass whole-file BLAKE3 verification, `sync_all()`, and atomic non-overwriting finalization.
+- Phase 2 / 2.1 data transfers require `FileMetadata.blake3_hash = Some(...)` on every offered file and valid filenames (`MAX_FILENAME_SEGMENT_BYTES = 255`); `TransferComplete` is emitted **only** after all files pass whole-file BLAKE3 verification, `sync_all()`, and transactional multi-file `finalize_transfer()` commit.
+- Note that multi-byte chunk/transfer totals in `TransferProgressEvent` track transfer-cumulative monotonically non-decreasing `verified_chunks` and `verified_bytes`, plus `completed_files` increments including `0`-byte empty files.

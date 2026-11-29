@@ -1,15 +1,19 @@
 //! Chunked file I/O, handle-relative filesystem safety, durable manifests,
 //! atomic finalization, and BLAKE3 integrity verification for MeshDrop.
 
+pub mod chunk_index;
 pub mod engine;
 pub mod error;
 pub mod fs_safety;
 pub mod manifest;
 pub mod sender_state;
 
+pub use chunk_index::{
+    expected_chunk_index_size_bytes, CHUNK_INDEX_HEADER_LEN, CHUNK_INDEX_RECORD_LEN,
+};
 pub use engine::{
-    CleanupReport, DurableProgressSnapshot, FaultPoint, FinalizedFileInfo, ResumeInspection,
-    StagingUsage, StorageConfig, StorageManager, TransferStorageSession,
+    CleanupReport, DurableProgressSnapshot, FaultPoint, FinalizedFileInfo, PendingQuotaGuard,
+    ResumeInspection, StagingUsage, StorageConfig, StorageManager, TransferStorageSession,
     DEFAULT_DISK_HEADROOM_BYTES, DEFAULT_DURABILITY_CHECKPOINT_CHUNKS,
 };
 pub use error::StorageError;

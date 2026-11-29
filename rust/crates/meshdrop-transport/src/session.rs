@@ -1,13 +1,19 @@
 //! Bounded session admission control, application deadlines, and cancellation helpers.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use meshdrop_core::{DeviceId, MAX_ACTIVE_TRANSFERS};
+use meshdrop_core::{
+    DeviceId, CHUNK_SIZE_ALIGNMENT_BYTES, MAX_ACTIVE_TRANSFERS, MAX_BUFFERED_CHUNK_MEMORY,
+};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 use crate::TransportError;
+
+/// Default maximum pending interactive/policy approval offers buffered concurrently.
+pub const DEFAULT_MAX_PENDING_APPROVALS: usize = 8;
 
 /// Configurable operational bounds protecting the receiver from slow-loris peers,
 /// abandoned handshakes, stalled transfers, and connection floods.
@@ -21,12 +27,16 @@ pub struct SessionLimits {
     pub control_message_timeout: Duration,
     /// Maximum duration allowed for user/policy approval of a `TransferOffer`.
     pub approval_timeout: Duration,
-    /// Maximum inactivity period without valid data/control progress during an active transfer.
+    /// Maximum inactivity period without valid payload chunk progress during an active transfer.
     pub transfer_inactivity_timeout: Duration,
     /// Maximum concurrent active authenticated sessions globally.
     pub max_concurrent_sessions: usize,
+    /// Maximum concurrent pending approval requests waiting on user/policy decision.
+    pub max_pending_approvals: usize,
     /// Maximum concurrent active transfers holding storage/disk engines globally.
     pub max_active_transfers: usize,
+    /// Maximum aggregate chunk-buffer memory (bytes) shared across concurrent transfers.
+    pub max_buffered_chunk_memory: usize,
     /// Maximum concurrent active sessions allowed from any single peer [`DeviceId`].
     pub max_sessions_per_peer: usize,
     /// Maximum concurrent in-flight QUIC/TLS handshakes before `incoming.refuse()`.
@@ -44,10 +54,201 @@ impl Default for SessionLimits {
             approval_timeout: Duration::from_secs(60),
             transfer_inactivity_timeout: Duration::from_secs(30),
             max_concurrent_sessions: 16,
+            max_pending_approvals: DEFAULT_MAX_PENDING_APPROVALS,
             max_active_transfers: MAX_ACTIVE_TRANSFERS,
+            max_buffered_chunk_memory: MAX_BUFFERED_CHUNK_MEMORY,
             max_sessions_per_peer: 2,
             max_pending_handshakes: 32,
             shutdown_grace_period: Duration::from_secs(2),
+        }
+    }
+}
+
+/// Shared global byte-budget manager accounting for chunk buffers across concurrent
+/// sender/receiver transfers and storage actor queues using RAII permits (`4 KiB` quantum).
+#[derive(Debug)]
+pub struct ChunkBufferBudget {
+    capacity_bytes: usize,
+    total_units: u32,
+    sem: Arc<Semaphore>,
+    used_bytes: Arc<AtomicUsize>,
+    peak_used_bytes: Arc<AtomicUsize>,
+}
+
+impl ChunkBufferBudget {
+    /// Creates a new global chunk buffer budget capped at `capacity_bytes` (minimum 4 KiB).
+    #[must_use]
+    pub fn new(capacity_bytes: usize) -> Self {
+        let quantum = (CHUNK_SIZE_ALIGNMENT_BYTES as usize).max(1);
+        let units_usize = (capacity_bytes / quantum).max(1);
+        let total_units = u32::try_from(units_usize).unwrap_or(u32::MAX);
+        let aligned_capacity = (total_units as usize).saturating_mul(quantum);
+        Self {
+            capacity_bytes: aligned_capacity,
+            total_units,
+            sem: Arc::new(Semaphore::new(total_units as usize)),
+            used_bytes: Arc::new(AtomicUsize::new(0)),
+            peak_used_bytes: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Configured global buffer byte budget.
+    #[must_use]
+    pub const fn capacity_bytes(&self) -> usize {
+        self.capacity_bytes
+    }
+
+    /// Current bytes reserved across active chunk buffers and queued storage writes.
+    #[must_use]
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes.load(Ordering::Acquire)
+    }
+
+    /// High-watermark peak bytes reserved concurrently in this budget.
+    #[must_use]
+    pub fn peak_used_bytes(&self) -> usize {
+        self.peak_used_bytes.load(Ordering::Acquire)
+    }
+
+    /// Approximate available bytes remaining in this budget.
+    #[must_use]
+    pub fn available_bytes(&self) -> usize {
+        self.sem
+            .available_permits()
+            .saturating_mul(CHUNK_SIZE_ALIGNMENT_BYTES as usize)
+    }
+
+    fn units_for_bytes(&self, bytes: usize) -> Result<(u32, usize), TransportError> {
+        if bytes == 0 {
+            return Ok((0, 0));
+        }
+        let quantum = CHUNK_SIZE_ALIGNMENT_BYTES as usize;
+        let units_usize = bytes.div_ceil(quantum).max(1);
+        let units = u32::try_from(units_usize).map_err(|_| {
+            TransportError::AdmissionRejected("buffer reservation size overflows u32".into())
+        })?;
+        if units > self.total_units {
+            return Err(TransportError::AdmissionRejected(format!(
+                "buffer allocation {} bytes exceeds global chunk buffer budget {} bytes",
+                bytes, self.capacity_bytes
+            )));
+        }
+        Ok((units, (units as usize).saturating_mul(quantum)))
+    }
+
+    fn record_acquire(&self, aligned_bytes: usize) -> BufferLease {
+        let new_used = self
+            .used_bytes
+            .fetch_add(aligned_bytes, Ordering::AcqRel)
+            .saturating_add(aligned_bytes);
+        let mut cur_peak = self.peak_used_bytes.load(Ordering::Acquire);
+        while new_used > cur_peak {
+            match self.peak_used_bytes.compare_exchange_weak(
+                cur_peak,
+                new_used,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur_peak = actual,
+            }
+        }
+        BufferLease {
+            _permit: None,
+            aligned_bytes,
+            used_bytes: Arc::clone(&self.used_bytes),
+        }
+    }
+
+    /// Attempts to reserve `bytes` immediately without blocking (e.g., for optional 2nd ping-pong buffer).
+    #[must_use]
+    pub fn try_acquire(&self, bytes: usize) -> Option<BufferLease> {
+        let Ok((units, aligned_bytes)) = self.units_for_bytes(bytes) else {
+            return None;
+        };
+        if units == 0 {
+            return Some(BufferLease {
+                _permit: None,
+                aligned_bytes: 0,
+                used_bytes: Arc::clone(&self.used_bytes),
+            });
+        }
+        let permit = self.sem.clone().try_acquire_many_owned(units).ok()?;
+        let mut lease = self.record_acquire(aligned_bytes);
+        lease._permit = Some(permit);
+        Some(lease)
+    }
+
+    /// Asynchronously waits until `bytes` fits in the global buffer budget, cancelling cleanly if `cancel` fires.
+    ///
+    /// # Errors
+    /// Returns [`TransportError::Cancelled`] on cancel or [`TransportError::AdmissionRejected`] if
+    /// `bytes` exceeds the total configured budget capacity.
+    pub async fn acquire(
+        &self,
+        bytes: usize,
+        cancel: &ShutdownSignal,
+    ) -> Result<BufferLease, TransportError> {
+        let (units, aligned_bytes) = self.units_for_bytes(bytes)?;
+        if units == 0 {
+            return Ok(BufferLease {
+                _permit: None,
+                aligned_bytes: 0,
+                used_bytes: Arc::clone(&self.used_bytes),
+            });
+        }
+        let mut rx = cancel.subscribe();
+        if *rx.borrow() {
+            return Err(TransportError::Cancelled);
+        }
+        let permit = tokio::select! {
+            _ = async {
+                while rx.changed().await.is_ok() {
+                    if *rx.borrow() {
+                        break;
+                    }
+                }
+            } => return Err(TransportError::Cancelled),
+            res = self.sem.clone().acquire_many_owned(units) => {
+                res.map_err(|_| TransportError::Cancelled)?
+            }
+        };
+        let mut lease = self.record_acquire(aligned_bytes);
+        lease._permit = Some(permit);
+        Ok(lease)
+    }
+}
+
+/// RAII lease accounting reserved bytes inside [`ChunkBufferBudget`]; releases automatically on drop.
+#[derive(Debug)]
+pub struct BufferLease {
+    _permit: Option<OwnedSemaphorePermit>,
+    aligned_bytes: usize,
+    used_bytes: Arc<AtomicUsize>,
+}
+
+impl Drop for BufferLease {
+    fn drop(&mut self) {
+        if self.aligned_bytes > 0 {
+            self.used_bytes
+                .fetch_sub(self.aligned_bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Chunk byte vector paired with an RAII [`BufferLease`] so live worker buffers and
+/// storage actor queue slots remain accounted for across async/blocking channels.
+#[derive(Debug)]
+pub(crate) struct BudgetedChunkBuf {
+    pub data: Vec<u8>,
+    _lease: BufferLease,
+}
+
+impl BudgetedChunkBuf {
+    pub fn new(capacity: usize, lease: BufferLease) -> Self {
+        Self {
+            data: vec![0u8; capacity],
+            _lease: lease,
         }
     }
 }
@@ -101,19 +302,37 @@ pub struct AdmissionController {
     limits: SessionLimits,
     handshake_semaphore: Arc<Semaphore>,
     session_semaphore: Arc<Semaphore>,
+    pending_approval_semaphore: Arc<Semaphore>,
     transfer_semaphore: Arc<Semaphore>,
+    buffer_budget: Arc<ChunkBufferBudget>,
     per_peer_active: Arc<Mutex<HashMap<DeviceId, usize>>>,
 }
 
 impl AdmissionController {
-    /// Creates a new [`AdmissionController`] enforcing `limits`.
+    /// Creates a new [`AdmissionController`] enforcing `limits` with its own [`ChunkBufferBudget`].
     #[must_use]
     pub fn new(limits: SessionLimits) -> Self {
+        Self::with_buffer_budget(
+            limits,
+            Arc::new(ChunkBufferBudget::new(limits.max_buffered_chunk_memory)),
+        )
+    }
+
+    /// Creates a new [`AdmissionController`] enforcing `limits` and sharing `buffer_budget`.
+    #[must_use]
+    pub fn with_buffer_budget(
+        limits: SessionLimits,
+        buffer_budget: Arc<ChunkBufferBudget>,
+    ) -> Self {
         Self {
             limits,
             handshake_semaphore: Arc::new(Semaphore::new(limits.max_pending_handshakes.max(1))),
             session_semaphore: Arc::new(Semaphore::new(limits.max_concurrent_sessions.max(1))),
+            pending_approval_semaphore: Arc::new(Semaphore::new(
+                limits.max_pending_approvals.max(1),
+            )),
             transfer_semaphore: Arc::new(Semaphore::new(limits.max_active_transfers.max(1))),
+            buffer_budget,
             per_peer_active: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -177,6 +396,22 @@ impl AdmissionController {
         })
     }
 
+    /// Attempts to acquire a pending approval slot separately from active transfer slots.
+    ///
+    /// # Errors
+    /// Returns [`TransportError::AdmissionRejected`] if pending approvals are saturated.
+    pub fn try_acquire_pending_approval(&self) -> Result<OwnedSemaphorePermit, TransportError> {
+        self.pending_approval_semaphore
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                TransportError::AdmissionRejected(format!(
+                    "pending approval queue limit ({}) reached",
+                    self.limits.max_pending_approvals
+                ))
+            })
+    }
+
     /// Attempts to acquire an active transfer storage/data-plane permit without blocking.
     ///
     /// # Errors
@@ -191,6 +426,30 @@ impl AdmissionController {
                     self.limits.max_active_transfers
                 ))
             })
+    }
+
+    /// Returns the shared global [`ChunkBufferBudget`].
+    #[must_use]
+    pub const fn buffer_budget(&self) -> &Arc<ChunkBufferBudget> {
+        &self.buffer_budget
+    }
+
+    /// Returns the number of currently active transfers (for diagnostics/tests).
+    #[must_use]
+    pub fn active_transfers(&self) -> usize {
+        self.limits
+            .max_active_transfers
+            .max(1)
+            .saturating_sub(self.transfer_semaphore.available_permits())
+    }
+
+    /// Returns the number of currently pending approval offers (for diagnostics/tests).
+    #[must_use]
+    pub fn pending_approvals(&self) -> usize {
+        self.limits
+            .max_pending_approvals
+            .max(1)
+            .saturating_sub(self.pending_approval_semaphore.available_permits())
     }
 
     /// Returns the number of currently active sessions (for diagnostics/tests).
