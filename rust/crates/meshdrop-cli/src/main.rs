@@ -1,11 +1,12 @@
-//! MeshDrop CLI — Phase 2 production peer-to-peer file transfer sender, receiver, resume, and keygen.
+//! MeshDrop CLI — peer-to-peer file transfer with persistent identity, QR pairing, and trust management.
 
 mod approval;
+mod profile;
 
 use std::fs::File;
 use std::future::Future;
 use std::io::{self, Read, Write};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -20,8 +21,8 @@ use meshdrop_core::{
 use meshdrop_protocol::TransferOffer;
 use meshdrop_storage::{StorageConfig, StorageManager, DEFAULT_DISK_HEADROOM_BYTES};
 use meshdrop_transport::{
-    generate_self_signed_pem, load_pem_files, write_pem_files, MeshDropClient, MeshDropServer,
-    OfferDecision, SenderTransferOutcome, SenderTransferStatus, SessionLimits, ShutdownSignal,
+    generate_self_signed_pem, write_pem_files, MeshDropClient, MeshDropServer, OfferDecision,
+    PeerPolicy, SenderTransferOutcome, SenderTransferStatus, SessionLimits, ShutdownSignal,
     TransferControlHandle, TransferExecutionConfig, TransferProgressEvent,
 };
 use tokio::sync::mpsc;
@@ -29,6 +30,9 @@ use tracing::info;
 use tracing_subscriber::EnvFilter;
 
 use crate::approval::ApprovalBroker;
+use crate::profile::{
+    receive_policy, resolve_target, Credentials, PairHostArgs, PairJoinArgs, TrustCommand,
+};
 
 /// Fixed 64 KiB buffer used for streaming file hashing so memory stays O(1).
 const STREAM_HASH_BUFFER_BYTES: usize = 64 * 1024;
@@ -37,15 +41,93 @@ const STREAM_HASH_BUFFER_BYTES: usize = 64 * 1024;
 #[command(
     name = "meshdrop-cli",
     version,
-    about = "MeshDrop peer-to-peer QUIC/TLS file transfer CLI (Phase 2)"
+    about = "MeshDrop peer-to-peer QUIC/TLS file transfer CLI"
 )]
 struct Cli {
+    /// Profile directory holding the persistent device key and trust store
+    /// (default: $MESHDROP_HOME, %APPDATA%/MeshDrop, or ~/.config/meshdrop).
+    #[arg(long, global = true)]
+    home: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Commands,
 }
 
 #[derive(Debug, Subcommand)]
+enum PairAction {
+    /// Show a QR code / invite link and wait for another device to join.
+    Host {
+        /// Local UDP address for the pairing endpoint.
+        #[arg(long, default_value = "0.0.0.0:0")]
+        bind: SocketAddr,
+        /// Display name shared with the other device.
+        #[arg(long, default_value = "MeshDrop Device")]
+        name: String,
+        /// Invite lifetime in seconds (10..=600).
+        #[arg(long, default_value_t = 120)]
+        ttl_secs: u64,
+        /// IP address(es) to advertise in the invite (default: primary LAN address).
+        #[arg(long)]
+        advertise: Vec<IpAddr>,
+        /// Do not draw the QR code (print only the invite link).
+        #[arg(long)]
+        no_qr: bool,
+        /// Port where this device runs `receive` (shared so the peer can send without --connect).
+        #[arg(long, default_value_t = 4242)]
+        receive_port: u16,
+    },
+    /// Join a device that is showing a pairing QR code / invite link.
+    Join {
+        /// The `meshdrop://pair?...` invite link.
+        invite: String,
+        /// Override the address hints embedded in the invite.
+        #[arg(long)]
+        connect: Option<SocketAddr>,
+        /// Display name shared with the other device.
+        #[arg(long, default_value = "MeshDrop Device")]
+        name: String,
+        /// Connection timeout in seconds per address.
+        #[arg(long, default_value_t = 10)]
+        timeout_secs: u64,
+        /// Port where this device runs `receive` (shared so the peer can send without --connect).
+        #[arg(long, default_value_t = 4242)]
+        receive_port: u16,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TrustAction {
+    /// List paired devices.
+    List,
+    /// Revoke a paired device (label, full id, or unique id prefix).
+    Revoke { peer: String },
+    /// Delete a paired device record.
+    Remove { peer: String },
+    /// Rename a paired device.
+    Rename { peer: String, label: String },
+}
+
+#[derive(Debug, Subcommand)]
 enum Commands {
+    /// Show this device's persistent identity (created on first use).
+    Identity {
+        /// Display name used when the identity is first created.
+        #[arg(long, default_value = "MeshDrop Device")]
+        name: String,
+    },
+
+    /// Pair with another device using a QR code or invite link.
+    Pair {
+        #[command(subcommand)]
+        action: PairAction,
+    },
+
+    /// Manage paired (trusted) devices.
+    Trust {
+        #[command(subcommand)]
+        action: TrustAction,
+    },
+
     /// Generate a self-signed development X.509 certificate and private key (PEM)
     /// and display its DeviceId fingerprint.
     Keygen {
@@ -65,12 +147,15 @@ enum Commands {
         /// Local UDP address and port to bind (e.g. 0.0.0.0:4242, or 127.0.0.1:0).
         #[arg(long, default_value = "0.0.0.0:4242")]
         bind: SocketAddr,
-        /// Path to the receiver's PEM certificate.
-        #[arg(long)]
-        cert: PathBuf,
+        /// Path to the receiver's PEM certificate (omit to use the persistent profile identity).
+        #[arg(long, requires = "key")]
+        cert: Option<PathBuf>,
         /// Path to the receiver's PEM private key.
+        #[arg(long, requires = "cert")]
+        key: Option<PathBuf>,
+        /// With the profile identity, also accept never-paired devices (interactive approval only).
         #[arg(long)]
-        key: PathBuf,
+        allow_untrusted: bool,
         /// Display name advertised in ServerHello.
         #[arg(long, default_value = "MeshDrop Receiver")]
         name: String,
@@ -110,18 +195,21 @@ enum Commands {
 
     /// Connect to a MeshDrop receiver over QUIC, verify its fingerprint, and transfer files.
     Send {
-        /// Receiver UDP address and port (e.g. 192.168.1.100:4242).
+        /// Receiver UDP address and port (optional with --to when the address is remembered).
         #[arg(long)]
-        connect: SocketAddr,
-        /// Path to the sender's PEM certificate.
-        #[arg(long)]
-        cert: PathBuf,
+        connect: Option<SocketAddr>,
+        /// Path to the sender's PEM certificate (omit to use the persistent profile identity).
+        #[arg(long, requires = "key")]
+        cert: Option<PathBuf>,
         /// Path to the sender's PEM private key.
+        #[arg(long, requires = "cert")]
+        key: Option<PathBuf>,
+        /// Paired receiver to send to (label, DeviceId, or unique id prefix).
         #[arg(long)]
-        key: PathBuf,
-        /// Expected receiver certificate fingerprint (64-hex BLAKE3 DeviceId).
+        to: Option<String>,
+        /// Expected receiver DeviceId (64-hex SPKI identity).
         #[arg(long)]
-        peer_fingerprint: String,
+        peer_fingerprint: Option<String>,
         /// Display name advertised in ClientHello.
         #[arg(long, default_value = "MeshDrop Sender")]
         name: String,
@@ -156,15 +244,15 @@ enum Commands {
 
     /// Resume a paused or interrupted Phase 2 transfer from sender durable state.
     Resume {
-        /// Receiver UDP address and port.
+        /// Receiver UDP address and port (defaults to the paired receiver's remembered address).
         #[arg(long)]
-        connect: SocketAddr,
-        /// Path to the sender's PEM certificate.
-        #[arg(long)]
-        cert: PathBuf,
+        connect: Option<SocketAddr>,
+        /// Path to the sender's PEM certificate (omit to use the persistent profile identity).
+        #[arg(long, requires = "key")]
+        cert: Option<PathBuf>,
         /// Path to the sender's PEM private key.
-        #[arg(long)]
-        key: PathBuf,
+        #[arg(long, requires = "cert")]
+        key: Option<PathBuf>,
         /// TransferId (32-char hex) printed when the transfer started or paused.
         #[arg(long)]
         transfer_id: String,
@@ -209,12 +297,66 @@ fn init_tracing() {
 }
 
 async fn run(cli: Cli) -> Result<(), String> {
+    let home = cli.home;
     match cli.command {
+        Commands::Identity { name } => profile::run_identity(home.as_deref(), &name),
+        Commands::Pair { action } => match action {
+            PairAction::Host {
+                bind,
+                name,
+                ttl_secs,
+                advertise,
+                no_qr,
+                receive_port,
+            } => {
+                profile::run_pair_host(
+                    home.as_deref(),
+                    PairHostArgs {
+                        bind,
+                        name,
+                        ttl_secs,
+                        advertise,
+                        no_qr,
+                        receive_port,
+                    },
+                )
+                .await
+            }
+            PairAction::Join {
+                invite,
+                connect,
+                name,
+                timeout_secs,
+                receive_port,
+            } => {
+                profile::run_pair_join(
+                    home.as_deref(),
+                    PairJoinArgs {
+                        invite,
+                        connect,
+                        name,
+                        timeout_secs,
+                        receive_port,
+                    },
+                )
+                .await
+            }
+        },
+        Commands::Trust { action } => profile::run_trust(
+            home.as_deref(),
+            match action {
+                TrustAction::List => TrustCommand::List,
+                TrustAction::Revoke { peer } => TrustCommand::Revoke(peer),
+                TrustAction::Remove { peer } => TrustCommand::Remove(peer),
+                TrustAction::Rename { peer, label } => TrustCommand::Rename(peer, label),
+            },
+        ),
         Commands::Keygen { cert, key, name } => run_keygen(&cert, &key, &name),
         Commands::Receive {
             bind,
             cert,
             key,
+            allow_untrusted,
             name,
             destination,
             allowed_peer_fingerprint,
@@ -228,9 +370,11 @@ async fn run(cli: Cli) -> Result<(), String> {
             metadata_only,
         } => {
             run_receive(ReceiveArgs {
+                home,
                 bind,
                 cert,
                 key,
+                allow_untrusted,
                 name,
                 destination,
                 allowed_peer_fingerprint,
@@ -249,6 +393,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             connect,
             cert,
             key,
+            to,
             peer_fingerprint,
             name,
             files,
@@ -263,9 +408,11 @@ async fn run(cli: Cli) -> Result<(), String> {
         } => {
             if files.is_empty() {
                 run_send_metadata_only(SendMetadataArgs {
+                    home,
                     connect,
                     cert,
                     key,
+                    to,
                     peer_fingerprint,
                     name,
                     offer_name,
@@ -277,9 +424,11 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .await
             } else {
                 run_send_files(SendFilesArgs {
+                    home,
                     connect,
                     cert,
                     key,
+                    to,
                     peer_fingerprint,
                     name,
                     files,
@@ -304,6 +453,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             timeout_secs,
         } => {
             run_resume(ResumeArgs {
+                home,
                 connect,
                 cert,
                 key,
@@ -336,29 +486,33 @@ fn run_keygen(cert_path: &Path, key_path: &Path, name: &str) -> Result<(), Strin
 ///
 /// Unattended `--auto-accept` requires an explicitly pinned `--allowed-peer-fingerprint`
 /// so arbitrary LAN devices cannot silently push offers.
-fn validate_receive_policy(
-    auto_accept: bool,
-    allowed_peer_fingerprint: Option<&str>,
-) -> Result<Option<DeviceId>, String> {
-    let parsed_pin = allowed_peer_fingerprint
-        .map(DeviceId::from_hex)
-        .transpose()
-        .map_err(|e| format!("invalid --allowed-peer-fingerprint: {e}"))?;
-
-    if auto_accept && parsed_pin.is_none() {
+fn validate_receive_policy(auto_accept: bool, policy: &PeerPolicy) -> Result<(), String> {
+    if auto_accept && matches!(policy, PeerPolicy::AnyAuthenticated) {
         return Err(
-            "refusing unsafe configuration: --auto-accept requires --allowed-peer-fingerprint"
+            "refusing unsafe configuration: --auto-accept requires --allowed-peer-fingerprint \
+             or the paired-devices-only profile mode"
                 .to_string(),
         );
     }
+    Ok(())
+}
 
-    Ok(parsed_pin)
+fn print_policy(policy: &PeerPolicy) {
+    match policy {
+        PeerPolicy::Pinned(pin) => println!("  Pinned Peer : {pin}"),
+        PeerPolicy::Trusted(_) => println!("  Accepting   : paired devices only (trust store)"),
+        PeerPolicy::AnyAuthenticated => {
+            println!("  Accepting   : any authenticated device (interactive approval)");
+        }
+    }
 }
 
 struct ReceiveArgs {
+    home: Option<PathBuf>,
     bind: SocketAddr,
-    cert: PathBuf,
-    key: PathBuf,
+    cert: Option<PathBuf>,
+    key: Option<PathBuf>,
+    allow_untrusted: bool,
     name: String,
     destination: PathBuf,
     allowed_peer_fingerprint: Option<String>,
@@ -373,13 +527,24 @@ struct ReceiveArgs {
 }
 
 async fn run_receive(args: ReceiveArgs) -> Result<(), String> {
-    let allowed_peer =
-        validate_receive_policy(args.auto_accept, args.allowed_peer_fingerprint.as_deref())?;
     validate_chunk_size(args.chunk_size)
         .map_err(|e| format!("invalid --chunk-size {}: {e}", args.chunk_size))?;
-
-    let bundle = load_pem_files(&args.cert, &args.key)
-        .map_err(|e| format!("failed to load receiver credentials: {e}"))?;
+    let creds = Credentials::load(
+        args.cert.as_deref(),
+        args.key.as_deref(),
+        args.home.as_deref(),
+        &args.name,
+    )?;
+    let pinned = args
+        .allowed_peer_fingerprint
+        .as_deref()
+        .map(DeviceId::from_hex)
+        .transpose()
+        .map_err(|e| format!("invalid --allowed-peer-fingerprint: {e}"))?;
+    let allowed_peer = receive_policy(&creds, pinned, args.allow_untrusted);
+    validate_receive_policy(args.auto_accept, &allowed_peer)?;
+    let _trust_reloader = creds.profile().map(profile::Profile::spawn_trust_reloader);
+    let bundle = creds.bundle().clone_bundle();
     let local_device = make_device_info(bundle.device_id, &args.name)?;
 
     let limits = SessionLimits::default();
@@ -401,9 +566,14 @@ async fn run_receive(args: ReceiveArgs) -> Result<(), String> {
         .cleanup_stale_transfers()
         .map_err(|e| format!("startup staging cleanup failed: {e}"))?;
 
-    let server =
-        MeshDropServer::bind_phase2(args.bind, &bundle, local_device, allowed_peer, limits)
-            .map_err(|e| format!("failed to start QUIC receiver: {e}"))?;
+    let server = MeshDropServer::bind_phase2(
+        args.bind,
+        &bundle,
+        local_device,
+        allowed_peer.clone(),
+        limits,
+    )
+    .map_err(|e| format!("failed to start QUIC receiver: {e}"))?;
     let actual_addr = server
         .local_addr()
         .map_err(|e| format!("failed to query bound address: {e}"))?;
@@ -429,9 +599,7 @@ async fn run_receive(args: ReceiveArgs) -> Result<(), String> {
             cleanup.removed_dirs, cleanup.retained_dirs, cleanup.quarantined_corrupt_dirs
         );
     }
-    if let Some(pin) = allowed_peer {
-        println!("  Pinned Peer : {pin}");
-    }
+    print_policy(&allowed_peer);
     println!("Waiting for incoming QUIC transfers (Ctrl+C to pause/stop cleanly)...");
     let _ = io::stdout().flush();
 
@@ -467,9 +635,10 @@ async fn run_receive(args: ReceiveArgs) -> Result<(), String> {
             move |peer_tls_id, peer_info, offer| {
                 let broker = broker_for_serve.clone();
                 let reject_reason = reject_reason.clone();
+                let allowed_peer = allowed_peer.clone();
                 async move {
                     resolve_offer_approval(
-                        allowed_peer,
+                        &allowed_peer,
                         auto_accept,
                         auto_reject,
                         reject_reason,
@@ -504,14 +673,19 @@ async fn run_receive(args: ReceiveArgs) -> Result<(), String> {
 
 async fn run_receive_metadata_only(
     args: ReceiveArgs,
-    allowed_peer: Option<DeviceId>,
+    allowed_peer: PeerPolicy,
     bundle: meshdrop_transport::CertificateBundle,
     local_device: DeviceInfo,
     limits: SessionLimits,
 ) -> Result<(), String> {
-    let server =
-        MeshDropServer::bind_with_limits(args.bind, &bundle, local_device, allowed_peer, limits)
-            .map_err(|e| format!("failed to start QUIC receiver: {e}"))?;
+    let server = MeshDropServer::bind_with_limits(
+        args.bind,
+        &bundle,
+        local_device,
+        allowed_peer.clone(),
+        limits,
+    )
+    .map_err(|e| format!("failed to start QUIC receiver: {e}"))?;
     let actual_addr = server
         .local_addr()
         .map_err(|e| format!("failed to query bound address: {e}"))?;
@@ -527,9 +701,7 @@ async fn run_receive_metadata_only(
         limits.client_hello_timeout.as_secs(),
         limits.approval_timeout.as_secs()
     );
-    if let Some(pin) = allowed_peer {
-        println!("  Pinned Peer : {pin}");
-    }
+    print_policy(&allowed_peer);
     println!("Waiting for incoming QUIC connections (Ctrl+C to stop)...");
     let _ = io::stdout().flush();
 
@@ -562,9 +734,10 @@ async fn run_receive_metadata_only(
             move |peer_tls_id, peer_info, offer| {
                 let broker = broker_for_serve.clone();
                 let reject_reason = reject_reason.clone();
+                let allowed_peer = allowed_peer.clone();
                 async move {
                     resolve_offer_approval(
-                        allowed_peer,
+                        &allowed_peer,
                         auto_accept,
                         auto_reject,
                         reject_reason,
@@ -593,7 +766,7 @@ async fn run_receive_metadata_only(
 
 #[allow(clippy::too_many_arguments)]
 async fn resolve_offer_approval(
-    allowed_peer: Option<DeviceId>,
+    allowed_peer: &PeerPolicy,
     auto_accept: bool,
     auto_reject: bool,
     reject_reason: Option<String>,
@@ -603,13 +776,15 @@ async fn resolve_offer_approval(
     offer: TransferOffer,
 ) -> Result<(), Option<String>> {
     if auto_accept {
-        if allowed_peer != Some(peer_tls_id) {
+        if matches!(allowed_peer, PeerPolicy::AnyAuthenticated)
+            || allowed_peer.admits(&peer_tls_id).is_err()
+        {
             return Err(Some(
-                "Auto-accept rejected: peer is not the pinned fingerprint".to_string(),
+                "Auto-accept rejected: peer is not pinned or trusted".to_string(),
             ));
         }
         println!(
-            "\nIncoming session from pinned peer {peer_tls_id}:\n{}",
+            "\nIncoming session from authorized peer {peer_tls_id}:\n{}",
             format_offer_summary(&peer_info, &offer)
         );
         println!("  Decision    : AUTO-ACCEPT");
@@ -637,10 +812,12 @@ async fn resolve_offer_approval(
 }
 
 struct SendMetadataArgs {
-    connect: SocketAddr,
-    cert: PathBuf,
-    key: PathBuf,
-    peer_fingerprint: String,
+    home: Option<PathBuf>,
+    connect: Option<SocketAddr>,
+    cert: Option<PathBuf>,
+    key: Option<PathBuf>,
+    to: Option<String>,
+    peer_fingerprint: Option<String>,
     name: String,
     offer_name: String,
     offer_size: u64,
@@ -650,10 +827,19 @@ struct SendMetadataArgs {
 }
 
 async fn run_send_metadata_only(args: SendMetadataArgs) -> Result<(), String> {
-    let bundle = load_pem_files(&args.cert, &args.key)
-        .map_err(|e| format!("failed to load sender credentials: {e}"))?;
-    let expected_peer = DeviceId::from_hex(&args.peer_fingerprint)
-        .map_err(|e| format!("invalid --peer-fingerprint: {e}"))?;
+    let creds = Credentials::load(
+        args.cert.as_deref(),
+        args.key.as_deref(),
+        args.home.as_deref(),
+        &args.name,
+    )?;
+    let (expected_peer, connect) = resolve_target(
+        &creds,
+        args.to.as_deref(),
+        args.peer_fingerprint.as_deref(),
+        args.connect,
+    )?;
+    let bundle = creds.bundle().clone_bundle();
     let local_device = make_device_info(bundle.device_id, &args.name)?;
 
     let file_meta = build_offer_file_metadata(None, &args.offer_name, args.offer_size)?;
@@ -669,18 +855,18 @@ async fn run_send_metadata_only(args: SendMetadataArgs) -> Result<(), String> {
         preferred_chunk_size_bytes: None,
     };
 
-    let bind_addr = ephemeral_bind_for(args.connect)?;
+    let bind_addr = ephemeral_bind_for(connect)?;
     let client = MeshDropClient::bind(bind_addr, bundle.clone_bundle(), local_device)
         .map_err(|e| format!("failed to bind QUIC sender endpoint: {e}"))?;
 
     println!(
         "Connecting to {} (expected fingerprint {})...",
-        args.connect,
+        connect,
         expected_peer.short_hex()
     );
     let timeout = Duration::from_secs(args.timeout_secs.max(1));
     let conn = client
-        .connect(args.connect, expected_peer, timeout)
+        .connect(connect, expected_peer, timeout)
         .await
         .map_err(|e| format!("connection failed: {e}"))?;
 
@@ -719,10 +905,12 @@ async fn run_send_metadata_only(args: SendMetadataArgs) -> Result<(), String> {
 }
 
 struct SendFilesArgs {
-    connect: SocketAddr,
-    cert: PathBuf,
-    key: PathBuf,
-    peer_fingerprint: String,
+    home: Option<PathBuf>,
+    connect: Option<SocketAddr>,
+    cert: Option<PathBuf>,
+    key: Option<PathBuf>,
+    to: Option<String>,
+    peer_fingerprint: Option<String>,
     name: String,
     files: Vec<PathBuf>,
     chunk_size: u32,
@@ -735,10 +923,19 @@ struct SendFilesArgs {
 async fn run_send_files(args: SendFilesArgs) -> Result<(), String> {
     validate_chunk_size(args.chunk_size)
         .map_err(|e| format!("invalid --chunk-size {}: {e}", args.chunk_size))?;
-    let expected_peer = DeviceId::from_hex(&args.peer_fingerprint)
-        .map_err(|e| format!("invalid --peer-fingerprint: {e}"))?;
-    let bundle = load_pem_files(&args.cert, &args.key)
-        .map_err(|e| format!("failed to load sender credentials: {e}"))?;
+    let creds = Credentials::load(
+        args.cert.as_deref(),
+        args.key.as_deref(),
+        args.home.as_deref(),
+        &args.name,
+    )?;
+    let (expected_peer, connect) = resolve_target(
+        &creds,
+        args.to.as_deref(),
+        args.peer_fingerprint.as_deref(),
+        args.connect,
+    )?;
+    let bundle = creds.bundle().clone_bundle();
     let local_device = make_device_info(bundle.device_id, &args.name)?;
 
     let cfg = TransferExecutionConfig {
@@ -754,7 +951,7 @@ async fn run_send_files(args: SendFilesArgs) -> Result<(), String> {
     let files = args.files;
     let note = args.note;
     execute_sender_cli_session(
-        args.connect,
+        connect,
         expected_peer,
         bundle,
         local_device,
@@ -769,9 +966,10 @@ async fn run_send_files(args: SendFilesArgs) -> Result<(), String> {
 }
 
 struct ResumeArgs {
-    connect: SocketAddr,
-    cert: PathBuf,
-    key: PathBuf,
+    home: Option<PathBuf>,
+    connect: Option<SocketAddr>,
+    cert: Option<PathBuf>,
+    key: Option<PathBuf>,
     transfer_id: String,
     peer_fingerprint: Option<String>,
     name: String,
@@ -803,8 +1001,23 @@ async fn run_resume(args: ResumeArgs) -> Result<(), String> {
         record.receiver_device_id
     };
 
-    let bundle = load_pem_files(&args.cert, &args.key)
-        .map_err(|e| format!("failed to load sender credentials: {e}"))?;
+    let creds = Credentials::load(
+        args.cert.as_deref(),
+        args.key.as_deref(),
+        args.home.as_deref(),
+        &args.name,
+    )?;
+    let (_, connect) = resolve_target(
+        &creds,
+        creds
+            .profile()
+            .and_then(|p| p.trust().get(&expected_peer))
+            .map(|_| expected_peer.to_hex())
+            .as_deref(),
+        Some(&expected_peer.to_hex()),
+        args.connect,
+    )?;
+    let bundle = creds.bundle().clone_bundle();
     if bundle.device_id != record.sender_device_id {
         return Err(format!(
             "sender certificate {} does not match recorded sender {}",
@@ -824,7 +1037,7 @@ async fn run_resume(args: ResumeArgs) -> Result<(), String> {
     };
 
     execute_sender_cli_session(
-        args.connect,
+        connect,
         expected_peer,
         bundle,
         local_device,
@@ -1017,7 +1230,7 @@ fn ephemeral_bind_for(connect: SocketAddr) -> Result<SocketAddr, String> {
     }
 }
 
-fn make_device_info(device_id: DeviceId, name: &str) -> Result<DeviceInfo, String> {
+pub(crate) fn make_device_info(device_id: DeviceId, name: &str) -> Result<DeviceInfo, String> {
     let info = DeviceInfo {
         device_id,
         name: name.to_string(),
@@ -1139,16 +1352,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn auto_accept_policy_requires_pinned_peer_fingerprint() {
-        assert!(validate_receive_policy(true, None).is_err());
-        assert!(validate_receive_policy(true, Some("not-hex")).is_err());
+    fn auto_accept_policy_requires_pinned_or_trusted_peers() {
+        assert!(validate_receive_policy(true, &PeerPolicy::AnyAuthenticated).is_err());
+        assert!(validate_receive_policy(false, &PeerPolicy::AnyAuthenticated).is_ok());
 
-        let valid_fp = DeviceId::from_bytes([0x12; 32]).to_hex();
-        let parsed = validate_receive_policy(true, Some(&valid_fp))
-            .expect("pinned auto-accept is permitted");
-        assert_eq!(parsed, Some(DeviceId::from_bytes([0x12; 32])));
+        let pinned = PeerPolicy::Pinned(DeviceId::from_bytes([0x12; 32]));
+        assert!(validate_receive_policy(true, &pinned).is_ok());
 
-        assert_eq!(validate_receive_policy(false, None).expect("ok"), None);
+        let store: Arc<dyn meshdrop_core::TrustResolver> =
+            Arc::new(meshdrop_storage::TrustStore::in_memory());
+        assert!(validate_receive_policy(true, &PeerPolicy::Trusted(store)).is_ok());
     }
 
     #[test]

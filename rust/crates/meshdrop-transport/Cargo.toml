@@ -12,13 +12,13 @@ workspace = true
 
 [dependencies]
 blake3.workspace = true
+mdns-sd = { version = "0.22", default-features = false }
 meshdrop-core = { path = "../meshdrop-core" }
 meshdrop-protocol = { path = "../meshdrop-protocol" }
 meshdrop-storage = { path = "../meshdrop-storage" }
 quinn.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
-rustls-pemfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

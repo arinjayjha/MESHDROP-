@@ -6,6 +6,7 @@ pub mod codec;
 pub mod data_plane;
 pub mod error;
 pub mod messages;
+pub mod pairing;
 
 pub use codec::{FrameCodec, DEFAULT_MAX_FRAME_SIZE};
 pub use data_plane::{
@@ -24,6 +25,10 @@ pub use messages::{
     TransferAccept, TransferCancel, TransferComplete, TransferFailure, TransferOffer,
     TransferPause, TransferProgress, TransferReject, TransferResumeRequest, TransferResumeResponse,
     MAX_FILES_PER_OFFER, MAX_NOTE_LEN,
+};
+pub use pairing::{
+    read_pairing_message, write_pairing_message, PairRequest, PairResponse, PairingMessage,
+    MAX_PAIRING_FRAME_BYTES,
 };
 
 #[cfg(test)]

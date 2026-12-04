@@ -11,6 +11,10 @@ pub enum StorageError {
     #[error("core validation error: {0}")]
     Core(#[from] CoreError),
 
+    /// Trust store is corrupt, ambiguous, or full.
+    #[error("trust store error: {0}")]
+    TrustStore(String),
+
     /// Operating-system filesystem I/O error.
     #[error("filesystem I/O error: {0}")]
     Io(#[from] std::io::Error),

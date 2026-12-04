@@ -330,3 +330,74 @@ Phase 2.1 — Production Stabilization & Reliability Hardening
 
 ### 6. Next Objective
 - **Phase 3 — Secure Device Pairing** (awaiting explicit user approval before starting; design frozen in `ADR-0008`).
+
+---
+
+## Session 7 — 2026-12-04 (Phase 3: Secure Device Pairing)
+
+### 1. Phase
+Phase 3 — SPKI identity, QR pairing, dynamic trust store (`ADR-0008` implemented).
+
+### 2. Delivered
+- SPKI-anchored `DeviceId` (domain-separated BLAKE3 `derive_key`) parsed via `rustls::server::ParsedCertificate`; ALPN cutover to `meshdrop/2`.
+- Persistent device key in a junction/symlink-refusing `StateDir`; certificates re-issued per load with stable identity.
+- `TrustStore` with BLAKE3-enveloped atomic persistence, cross-process merge and hot reload; implements `TrustResolver`.
+- `PeerPolicy` (`AnyAuthenticated` / `Pinned` / `Trusted`) evaluated per handshake, before each offer/resume, and after approval.
+- Pairing over dedicated ALPN `meshdrop-pair/1` with channel-bound proofs (TLS exporter), single-use 120 s invites, 3-strike burn.
+- CLI: `identity`, `pair host|join` (terminal QR via `qrcode`), `trust list|revoke|remove|rename`, paired-only `receive`, `send --to`.
+
+### 3. Decisions
+- BLAKE3 instead of SHA-256 for SPKI ids (single hash primitive; domain separation guarantees no confusion with legacy ids).
+- Clean cutover with re-pairing (no dual-format ids) signalled by the ALPN bump.
+- Persist only the private key; certificates are disposable wrappers.
+
+### 4. Verification
+- `cargo fmt --all -- --check`: PASS
+- `cargo clippy --workspace --all-targets --all-features -- -D warnings`: PASS
+- `cargo test --workspace --all-targets`: **PASS — 107/107**
+
+### 5. Next Objective
+- Phase 4 — UniFFI bindings (`meshdrop-ffi`) and the native Android app.
+
+
+---
+
+## Session 8 — 2026-12-04 (Phases 4–8: Android App, Discovery, Reliability, Performance/Security, Production Readiness)
+
+### 1. Phase
+Phases 4–8 (`ADR-0009`).
+
+### 2. Delivered
+- `meshdrop-ffi`: UniFFI 0.33 `MeshDropNode` + `PairingSession` + `NodeEventListener`, typed `MeshDropError`, engine-owned Tokio runtime, background send/resume/pause/cancel jobs, paired-only receiver with explicit offer decisions, discovery. New build-tool crate `uniffi-bindgen`.
+- `meshdrop-transport::discovery` (mDNS/DNS-SD) and the backward-compatible `transfer_port` pairing extension. `SenderStateStore::list()`.
+- Android app: Gradle builds the Rust library (cargo-ndk, 3 ABIs) and generates bindings. Modules:
+  - `:core`: `MeshDropEngine` with Flows.
+  - `:data`: Room history, DataStore, `FileStager`, `FilePublisher`, `TransferCoordinator`, `DiscoveryManager`.
+  - `:features`: 11 Compose screens.
+  - `:app`: foreground service, notifications with actions, share-sheet intake.
+- Reliability: `INTERRUPTED` recovery, staging sweep, resumable sends listed after restart, low-storage auto-decline, superseded-row cleanup on resume.
+- Phase 7: `ffi_benchmark` (release, loopback) and the binary/APK size report. Security test matrix and threat-model rows for FFI, Android and discovery.
+- Phase 8:
+  - CI workflows for Rust (three-OS tests, audit) and Android (APK, tests, lint), plus a tagged release workflow.
+  - Scripts, a release profile (thin LTO), and the API reference, database schema, deployment guide, diagrams and README.
+
+### 3. Issues Found & Fixed
+- A UniFFI error field named `message` collides with `Throwable.message` in Kotlin and stops the generated code compiling. Renamed to `detail`.
+- Pairing recorded the peer's ephemeral pairing port. `transfer_port` now carries the real receive port, and Android uses the fixed port 47820 so invites and adverts stay valid.
+- `[::]` binds are not dual-stack on Windows. The receiver binds `0.0.0.0`.
+- Engine job ids restart per process, so Room rows are keyed `<session>-<job>`.
+- A service off/on race could stop a freshly started receiver. A new instance now waits for the previous teardown.
+- `cargo audit` warnings:
+  - Replaced the unmaintained `rustls-pemfile` with `rustls-pki-types` `PemObject`.
+  - Updated the yanked `pin-project-lite`.
+  - Documented an ignore for `basic-toml`, which is reached only through the build-time binding generator and is verified absent from the shipped `.so`.
+- Lint: `NewApi` on UniFFI's runtime-guarded `java.lang.ref.Cleaner` probe is suppressed for generated sources only. The service notification update now goes through the permission-checked helper.
+- The root README CLI demo had mangled `\t`/`\r`/`\n` escape sequences from an earlier scripted edit. Rewritten.
+
+### 4. Verification
+- `cargo fmt --all -- --check`: PASS · `cargo clippy … -D warnings`: PASS · `cargo test --workspace --all-targets`: **PASS — 111/111** · `cargo audit --deny warnings`: PASS
+- `./gradlew assembleDebug assembleRelease testDebugUnitTest lintDebug :data:assembleDebugAndroidTest`: **BUILD SUCCESSFUL**. JVM tests 8/8; lint 0 errors; R8 release APK 21.9 MiB (3 ABIs, unsigned).
+- Not executed (needs hardware): instrumented tests, the manual two-phone plan, and Wi-Fi/battery profiling.
+
+### 5. Next Objective
+- Run the device test plan and Phase 7 hardware measurements; then Phase 9 (other platforms, Keystore-wrapped key, Wi-Fi Direct).

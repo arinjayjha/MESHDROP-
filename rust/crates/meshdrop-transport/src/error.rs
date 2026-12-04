@@ -97,6 +97,18 @@ pub enum TransportError {
     #[error("QUIC stream closed unexpectedly: {0}")]
     StreamClosed(#[from] quinn::ClosedStream),
 
+    /// Peer is not admitted by the server's live [`crate::PeerPolicy`] (unknown or revoked).
+    #[error("peer not admitted: {0}")]
+    PeerNotTrusted(String),
+
+    /// mDNS / DNS-SD discovery could not start or failed.
+    #[error("discovery error: {0}")]
+    Discovery(String),
+
+    /// Pairing exchange failed (expired/used invite, bad proof, rejection, or I/O).
+    #[error("pairing failed: {0}")]
+    Pairing(String),
+
     /// Authenticated peer certificate chain was missing after TLS handshake.
     #[error("peer did not present a verifiable TLS certificate")]
     PeerIdentityMissing,

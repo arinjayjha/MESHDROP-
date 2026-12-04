@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lint>
+    <!-- The adaptive icon stays in mipmap-anydpi-v26: AAPT does not resolve it from mipmap-anydpi. -->
+    <issue id="ObsoleteSdkInt" severity="ignore" />
+</lint>

@@ -1,6 +1,6 @@
 # ADR-0008: Phase 3 Persistent SPKI Identity and Dynamic Trust Store Architecture
 
-- **Status:** Proposed (Architecture Design for Phase 3; **not** implemented in Phase 2.1)
+- **Status:** Accepted & Implemented (Phase 3, 2026-12-04 — see §5 for implementation deltas)
 - **Date:** 2026-11-29
 - **Deciders:** MeshDrop Architecture & Security Engineering
 - **Supersedes / Extends:** [ADR-0003](./ADR-0003-mtls-fingerprint-verification.md), [ADR-0004](./ADR-0004-session-hardening-and-transfer-id.md)
@@ -97,3 +97,14 @@ Transitioning from Phase 2.1 (`from_certificate_der`) to Phase 3 (`from_spki_der
 ## 4. Implementation Boundaries (Phase 2.1 Verification)
 
 This ADR records the frozen **design decision** only. **Zero Phase 3 features** (QR code encoding, mDNS/NSD discovery, `TrustStore` runtime persistence, or SPKI migration code) are implemented in Phase 2.1. Current runtime behavior continues using Phase 2.1 mTLS certificate fingerprints until Phase 3 is explicitly approved.
+
+## 5. Phase 3 Implementation Record (2026-12-04)
+
+The design above was implemented with the following concrete choices:
+
+1. **Derivation:** `DeviceId = BLAKE3-derive_key("MeshDrop 2026-11 device-id SubjectPublicKeyInfo v2", SPKI_DER)` (`meshdrop_core::DeviceId::from_spki_der`). BLAKE3 key derivation was chosen over SHA-256 to stay within the project's single hash primitive; the domain-separated context guarantees SPKI ids never collide with legacy full-certificate hashes. SPKI bytes come from `rustls::server::ParsedCertificate` (full X.509 parse; malformed certificates are rejected as `BadEncoding`).
+2. **Cutover marker:** the transfer ALPN moved from `meshdrop/1` to `meshdrop/2`, so Phase 2.1 peers fail ALPN negotiation explicitly (re-pairing required; no dual-meaning ids).
+3. **Persistent identity:** only the ECDSA P-256 PKCS#8 key (`device-key.pem`) is persisted inside a symlink/junction-refusing `StateDir` (`0600` on Unix, per-user profile ACLs on Windows). The TLS certificate is re-issued from the key on every load, which is safe because identity is SPKI-bound. Android Keystore integration follows the `IdentityProvider` boundary in Phase 4.
+4. **Trust store:** `meshdrop_storage::TrustStore` (`trust.cbor`, BLAKE3 envelope, atomic replace) implements `meshdrop_core::TrustResolver` from an `Arc` snapshot; mutations merge with on-disk state, and `reload_if_changed()` (polled every 1 s by the CLI receiver) propagates pairing/revocation across processes. States: `Trusted`, `Revoked` (re-pairing via a fresh invite re-trusts).
+5. **Policy:** `meshdrop_transport::PeerPolicy::{AnyAuthenticated, Pinned, Trusted}` drives the client-certificate verifier per handshake; `ManagedPeerSession::ensure_peer_admitted()` re-checks before every offer/resume and again after interactive approval.
+6. **Pairing:** dedicated `meshdrop-pair/1` ALPN endpoint (`PairingHost` / `join_pairing`); invite URI `meshdrop://pair?v=1&id=…&s=…&exp=…&n=…&a=…`; proofs `BLAKE3-keyed(secret, "MESHDROP-PAIR-V1\0" || role || host_id || joiner_id || TLS-exporter("EXPORTER-meshdrop-pairing-v1"))` verified in constant time; single use; burned after 3 bad proofs; default TTL 120 s (max 600 s).

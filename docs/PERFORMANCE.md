@@ -1,7 +1,7 @@
 # MeshDrop Performance Report
 
-**Status:** Phase 1 & Phase 2.1 Release-Mode Loopback Benchmarks Measured (`n = 10` samples for P95)  
-**Last Updated:** 2026-11-29
+**Status:** Phases 1, 2.1 & 7 Release-Mode Loopback Benchmarks Measured; on-device Wi-Fi/battery profiling pending hardware  
+**Last Updated:** 2026-12-04
 
 ---
 
@@ -92,4 +92,55 @@ Measured by spawning separate `meshdrop-cli.exe receive` and `meshdrop-cli.exe s
 1. **Bounded Memory & Window Discipline:** Global chunk buffer allocation across concurrent transfers and storage queues is hard-capped at `MAX_BUFFERED_CHUNK_MEMORY = 32 MiB` (`ChunkBufferBudget`), paired with `4 MiB` per-stream and `16 MiB` connection QUIC receive/send windows.
 2. **Default Chunk Size = `256 KiB` (`DEFAULT_CHUNK_SIZE_BYTES = 262,144`):** Achieves `78.23 MB/s` median at `100 MB` and `78.53 MB/s` median at `1024 MB` while avoiding excessive per-chunk `.chunks.idx` metadata writes seen at `64 KiB` (`26.96 MB/s` at `100 MB`) and bounding worst-case crash recovery rollback (`16 × 256 KiB = 4 MiB`).
 3. **Why Larger Chunks Excel on Multi-GB NVMe Runs:** At fixed `durability_checkpoint_chunks = 16`, `64 KiB` executes `1,024` `FlushFileBuffers` (`sync_all`) + `manifest.cbor` rewrites plus `16,384` positional `.chunks.idx` writes per GiB vs `256` checkpoints (`4,096` entries) at `256 KiB` and `64` checkpoints (`1,024` entries) at `1024 KiB` (`81.92 MB/s` median at `1024 MB`).
-4. **Still Deferred to Phase 7:** Two-device Android-to-PC Wi-Fi 5/6 RF throughput, Android battery/thermal profiling, and congestion behavior over lossy wireless links.
+4. **Not yet measured:** two-device Wi-Fi 5/6 RF throughput, Android battery/thermal profiling, and congestion over lossy wireless links. These need physical hardware; see §7.4 for the method.
+
+---
+
+## 7. Phase 7: App Engine Path, Binary Footprint & Device Plan (`2026-12-04`)
+
+### 7.1 FFI end-to-end benchmark (Measured)
+
+- **Command:** `cargo run --release -p meshdrop-ffi --example ffi_benchmark -- 5 10,100,1024`
+- **What it measures:** two `MeshDropNode`s in one process, driven through the same API the Android app uses. Each send includes the offer, the `on_incoming_offer` callback, `respond_to_offer(accept)`, 1 MiB chunks over QUIC + TLS 1.3 (`meshdrop/2`, `PeerPolicy::Trusted`), receiver staging, BLAKE3 verification, atomic commit and `on_transfer_finished`. The timer runs from the `send_files()` call to the sender's `Completed` callback. Android's SAF staging copy is not included.
+- **Host:** same as §1 (i5-1235U, Windows 11, NVMe), `rustc 1.100.0`, `quinn 0.11.12`, `rustls 0.23.46`, `uniffi 0.33.0`, release profile with thin LTO. Payloads were written to `%TEMP%` on `C:`. Loopback only.
+
+| Operation | `n` | Min | Median | P95 |
+| :--- | :---: | :---: | :---: | :---: |
+| Node start (new identity: keygen + trust store + runtime) | 5 | 2.55 ms | 3.36 ms | 5.82 ms |
+| QR pairing (QUIC + TLS 1.3 + channel-bound proofs + both trust writes) | 5 | 96.47 ms | 104.91 ms | 132.18 ms |
+| Send 10 MiB (offer → completed) | 5 | 186.42 ms (56.2 MB/s) | 202.77 ms (**51.7 MB/s**) | 252.87 ms |
+| Send 100 MiB | 5 | 787.98 ms (133.1 MB/s) | 807.68 ms (**129.8 MB/s**) | 920.36 ms |
+| Send 1024 MiB | 5 | 9260.31 ms (116.0 MB/s) | 9985.50 ms (**107.5 MB/s**) | 12258.14 ms |
+
+Progress callbacks: 1.0, 5.2 and 48.0 per run, which is about one every 200 ms. The UI layer samples history writes and notification updates at 1 s on top of that.
+
+**Reading:** the full app path (FFI, callbacks, approval round trip, 1 MiB chunks) is at or above the Phase 2.1 CLI-engine figures (§4–5: ~78–82 MB/s at 256 KiB, ~139 MB/s at 1 MiB). It is far above practical Wi-Fi 5/6 goodput (~30–110 MB/s), so on phones the link, not the engine, is expected to be the bottleneck. The 10 MiB row is dominated by fixed costs: connection, approval round trip, whole-file verification and fsyncs.
+
+### 7.2 Binary & package footprint (Measured)
+
+Release profile (thin LTO, `codegen-units = 1`, `strip = "debuginfo"`), cargo-ndk, Android API 29, measured `2026-12-04`:
+
+| Artifact | Size |
+| :--- | ---: |
+| `libmeshdrop_ffi.so` arm64-v8a | 6.32 MiB (6,629,608 B) |
+| `libmeshdrop_ffi.so` armeabi-v7a | 4.52 MiB (4,736,852 B) |
+| `libmeshdrop_ffi.so` x86_64 | 6.59 MiB (6,912,512 B) |
+| Release APK, universal 3-ABI, R8 minified + resource shrink (unsigned) | 21.9 MiB (22,955,317 B) |
+| of which `classes.dex` (Compose, CameraX, Room, JNA, bindings) | 3.35 MiB |
+| Debug APK, universal, unminified (Material icons-extended dominates) | 86.6 MiB |
+
+Per-ABI splits or an App Bundle would ship only one engine library per device (about 4.5–6.6 MiB plus the shared dex and resources).
+
+### 7.3 Memory & CPU bounds (by construction, verified in Phase 2.1)
+
+Chunk memory is hard-capped at 32 MiB per process (`ChunkBufferBudget`), and QUIC windows at 4 MiB per stream and 16 MiB per connection. The engine runtime uses 4 worker threads. Phase 2.1 measured CLI peak RAM of 12–16 MB at 1 GiB. The FFI node adds the UniFFI glue and the callback thread hop but no buffering layer.
+
+### 7.4 On-device measurement plan (pending hardware)
+
+| Metric | Method |
+|---|---|
+| Wi-Fi throughput | 1 GiB and 10 × 100 MB, phone→phone and phone→CLI on 5 GHz Wi-Fi 5/6; median of 5; record RSSI and link rate |
+| CPU | `adb shell top -H -p <pid>` during transfer; `simpleperf record -g` for hot paths |
+| Memory | `adb shell dumpsys meminfo dev.meshdrop` peak PSS during a 1 GiB transfer |
+| Battery | `adb shell dumpsys batterystats --reset` → 1 GiB receive → Battery Historian; also idle drain with the receive service on for 1 h (mDNS + multicast lock) |
+| Thermal | `adb shell dumpsys thermalservice` before and after five consecutive 1 GiB transfers |

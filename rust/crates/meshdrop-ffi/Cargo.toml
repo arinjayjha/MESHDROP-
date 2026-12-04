@@ -8,10 +8,22 @@ repository.workspace = true
 description = "UniFFI bindings exposing the MeshDrop Rust engine to Kotlin/Android and future clients."
 
 [lib]
+name = "meshdrop_ffi"
 crate-type = ["cdylib", "rlib"]
 
-[lints]
-workspace = true
+# This crate is the single, documented exception to the workspace-wide `forbid(unsafe_code)`:
+# UniFFI's scaffolding macros generate the `extern "C"` glue. No hand-written `unsafe` exists here.
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
 
 [dependencies]
-# Phase 4 will add UniFFI and core/transport/storage bindings.
+meshdrop-core = { path = "../meshdrop-core" }
+meshdrop-protocol = { path = "../meshdrop-protocol" }
+meshdrop-storage = { path = "../meshdrop-storage" }
+meshdrop-transport = { path = "../meshdrop-transport" }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uniffi = "0.33"

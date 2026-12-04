@@ -1,0 +1,9 @@
+# cargo-audit configuration. Every ignore must name the dependency path and why it is safe.
+[advisories]
+ignore = [
+    # basic-toml (unmaintained): reached only through uniffi_bindgen -> askama, the build-time
+    # Kotlin binding generator, which parses askama's own config and renders our templates.
+    # It never handles untrusted input and is not linked into libmeshdrop_ffi.so or the CLI.
+    # Revisit when UniFFI moves askama/basic-toml.
+    "RUSTSEC-2026-0374",
+]

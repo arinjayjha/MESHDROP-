@@ -17,6 +17,7 @@ meshdrop-core = { path = "../meshdrop-core" }
 meshdrop-protocol = { path = "../meshdrop-protocol" }
 meshdrop-storage = { path = "../meshdrop-storage" }
 meshdrop-transport = { path = "../meshdrop-transport" }
+qrcode = { version = "0.15.0", default-features = false }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

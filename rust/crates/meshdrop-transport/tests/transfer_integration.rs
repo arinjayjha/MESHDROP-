@@ -3,6 +3,7 @@
 //! adverse wire faults, rejections, cancellation, pause/disconnect + resume,
 //! corrupt manifests, changed source files, destination collisions, and disk exhaustion.
 
+use rustls::pki_types::pem::PemObject;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -2556,11 +2557,10 @@ async fn malformed_control_messages_and_progress_accounting_with_empty_files() {
         let (rogue_cert_pem, rogue_key_pem, rogue_id) =
             generate_self_signed_pem("rogue-rx").expect("rogue cert");
         let certs: Vec<_> =
-            rustls_pemfile::certs(&mut std::io::Cursor::new(rogue_cert_pem.as_bytes()))
+            rustls::pki_types::CertificateDer::pem_slice_iter(rogue_cert_pem.as_bytes())
                 .collect::<Result<_, _>>()
                 .expect("certs");
-        let key = rustls_pemfile::private_key(&mut std::io::Cursor::new(rogue_key_pem.as_bytes()))
-            .expect("read key")
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(rogue_key_pem.as_bytes())
             .expect("key");
         let mut tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),

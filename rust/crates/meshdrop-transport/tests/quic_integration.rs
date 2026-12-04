@@ -437,7 +437,7 @@ async fn server_rejects_client_without_client_certificate() {
             _: &[u8],
             _: rustls::pki_types::UnixTime,
         ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-            if DeviceId::from_certificate_der(end_entity.as_ref()) == self.0 {
+            if meshdrop_transport::device_id_from_certificate(end_entity).ok() == Some(self.0) {
                 Ok(rustls::client::danger::ServerCertVerified::assertion())
             } else {
                 Err(rustls::Error::InvalidCertificate(

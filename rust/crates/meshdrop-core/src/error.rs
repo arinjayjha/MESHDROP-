@@ -15,6 +15,10 @@ pub enum CoreError {
     #[error("operating system CSPRNG failed: {0}")]
     RngFailed(String),
 
+    /// Pairing invite URI or payload failed validation.
+    #[error("invalid pairing invite: {0}")]
+    InvalidPairingInvite(String),
+
     /// Device display name or metadata string failed validation.
     #[error("invalid device metadata: {0}")]
     InvalidDeviceInfo(String),

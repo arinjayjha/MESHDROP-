@@ -1,0 +1,15 @@
+[package]
+name = "uniffi-bindgen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Build tool generating Kotlin bindings for meshdrop-ffi (not shipped)."
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+uniffi = { version = "0.33", features = ["cli"] }

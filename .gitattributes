@@ -1,0 +1,6 @@
+# Scripts executed on Linux/macOS CI must keep LF endings even when committed from Windows.
+*.sh       text eol=lf
+gradlew    text eol=lf
+*.bat      text eol=crlf
+*.ps1      text eol=crlf
+*.jar      binary

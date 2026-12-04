@@ -6,6 +6,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added (Phases 4–8 — Android App, Discovery, Reliability, Production Readiness — 2026-12-04)
+- `meshdrop-ffi`: UniFFI 0.33 `MeshDropNode` API (identity, trust management, `PairingSession`, paired-only receiver with offer decisions, background send/resume/pause/cancel jobs, resumable-transfer listing, discovery), the `NodeEventListener` callback interface, typed `MeshDropError`, `tests/node_e2e.rs`, and the `ffi_benchmark` example. New build-tool crate `uniffi-bindgen`.
+- `meshdrop-transport`: mDNS/DNS-SD discovery (`Discovery`, `DiscoveryEvent`, `_meshdrop._udp.local.`, TXT `id`/`name`/`v=2`).
+- `meshdrop-protocol`: optional, backward-compatible `transfer_port` in `PairRequest` / `PairResponse`; pairing now records the peer's receiver address.
+- `meshdrop-storage`: `SenderStateStore::list()`.
+- Android app (`android/`): Gradle multi-module project (`:core`, `:data`, `:features`, `:app`). Gradle builds the Rust library for arm64-v8a/armeabi-v7a/x86_64 with cargo-ndk and generates Kotlin bindings. It includes:
+  - 11 Compose screens: onboarding, home, devices, device detail, show QR, scan QR (CameraX + ZXing), send, transfers, incoming offer, history and settings.
+  - Foreground receive service with notifications, including Accept/Decline actions.
+  - mDNS browse/advertise with a Wi-Fi multicast lock.
+  - Share-sheet integration (`ACTION_SEND` / `SEND_MULTIPLE`).
+  - Room transfer history, DataStore settings, SAF staging and MediaStore publishing to `Downloads/MeshDrop`.
+  - Crash/restart recovery (`INTERRUPTED` rows, staging sweep, resumable sends).
+  - Low-storage auto-decline and auto-accept for paired devices.
+- CI/CD: `.github/workflows/rust.yml` (fmt, clippy, three-OS tests, release build, `cargo audit`), `android.yml` (APK, unit tests, lint), `release.yml` (tagged CLI binaries + release APK + checksums). Scripts `scripts/verify.sh`, `verify.ps1` and `build-android.sh`.
+- Docs: `API_REFERENCE.md`, `DATABASE_SCHEMA.md`, `DEPLOYMENT.md`, `ADR-0009`, architecture diagrams, Phase 7 performance and security sections.
+
+### Changed (Phases 4–8)
+- Rust `release` profile: thin LTO, `codegen-units = 1`, `strip = "debuginfo"` (the symbol table stays for UniFFI metadata).
+- `meshdrop-transport` reads PEM through `rustls-pki-types` (`PemObject`) instead of the unmaintained `rustls-pemfile`.
+
+### Added (Phase 3 — Secure Device Pairing — 2026-12-04)
+- `meshdrop-core`: `DeviceId::from_spki_der` (BLAKE3 `derive_key`, context `DEVICE_ID_SPKI_CONTEXT`), `TrustResolver` / `TrustStatus`, and the `pairing` module (`PairingInvite` URI encode/parse, `PairingSecret`, channel-bound `pairing_proof` / constant-time `verify_pairing_proof`).
+- `meshdrop-protocol`: `PairingMessage` (`PairRequest` / `PairResponse`) with bounded 16 KiB length-prefixed CBOR framing.
+- `meshdrop-storage`: `TrustStore` (durable `trust.cbor`, BLAKE3 envelope, cross-process merge + hot reload) and `StateDir` (symlink/junction-refusing state directory with private atomic writes).
+- `meshdrop-transport`: `device_id_from_certificate` (SPKI), persistent identity (`load_or_create_identity`, `issue_certificate`), `PeerPolicy` (`AnyAuthenticated` / `Pinned` / `Trusted`) with live re-checks via `ManagedPeerSession::ensure_peer_admitted`, pairing endpoints (`PairingHost`, `join_pairing`) on ALPN `meshdrop-pair/1`, and new `PeerNotTrusted` / `Pairing` errors.
+- `meshdrop-cli`: global `--home`, `identity`, `pair host|join` with terminal QR codes, `trust list|revoke|remove|rename`, paired-only `receive` (default without `--cert/--key`), `send --to <label>` with remembered addresses, profile-aware `resume`.
+
+### Changed (Phase 3)
+- **Breaking:** transfer ALPN is now `meshdrop/2` and every `DeviceId` is SPKI-derived; Phase 2.1 peers and pins must be re-paired. Paused Phase 2.1 transfers bound to old ids fail closed on resume (`ADR-0008` §2.5).
+- `MeshDropServer::bind*` accept `impl Into<PeerPolicy>` (existing `Option<DeviceId>` call sites keep working).
+- `--cert/--key` are now optional on `receive`, `send`, and `resume`; `--auto-accept` is also allowed in paired-only mode.
+
 ### Stabilized / Hardened (Phase 2.1 — 2026-11-29)
 - `meshdrop-core`: Added `MAX_FILENAME_SEGMENT_BYTES = 255` and enforced segment length bounds in `validate_segment()`.
 - `meshdrop-protocol`: Implemented `TransferResumeRequest::validate()` and `TransferProgress::validate()`, strengthened `TransferResumeResponse::validate()`, and enforced validation across `ControlMessage::validate()`.

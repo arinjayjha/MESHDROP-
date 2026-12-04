@@ -23,7 +23,7 @@ use tracing::{debug, info, warn};
 use crate::session::{
     AdmissionController, ChunkBufferBudget, SessionGuard, SessionLimits, ShutdownSignal,
 };
-use crate::tls::{build_client_config, build_server_config};
+use crate::tls::{build_client_config, build_server_config, PeerPolicy};
 use crate::transfer::{
     client_control_handshake, execute_sender_resume, execute_sender_transfer,
     handle_receiver_transfer, read_with_deadline_and_cancel, send_terminal_control_message,
@@ -108,6 +108,7 @@ pub struct MeshDropServer {
     local_version: ProtocolVersion,
     codec: FrameCodec,
     admission: AdmissionController,
+    peer_policy: PeerPolicy,
 }
 
 impl MeshDropServer {
@@ -120,13 +121,13 @@ impl MeshDropServer {
         bind_addr: SocketAddr,
         identity: &CertificateBundle,
         local_device: DeviceInfo,
-        allowed_peer_fingerprint: Option<DeviceId>,
+        peer_policy: impl Into<PeerPolicy>,
     ) -> Result<Self, TransportError> {
         Self::bind_with_config(
             bind_addr,
             identity,
             local_device,
-            allowed_peer_fingerprint,
+            peer_policy,
             SessionLimits::default(),
             ProtocolVersion::CURRENT,
             PeerCapabilities::phase1_default(),
@@ -141,14 +142,14 @@ impl MeshDropServer {
         bind_addr: SocketAddr,
         identity: &CertificateBundle,
         local_device: DeviceInfo,
-        allowed_peer_fingerprint: Option<DeviceId>,
+        peer_policy: impl Into<PeerPolicy>,
         limits: SessionLimits,
     ) -> Result<Self, TransportError> {
         Self::bind_with_config(
             bind_addr,
             identity,
             local_device,
-            allowed_peer_fingerprint,
+            peer_policy,
             limits,
             ProtocolVersion::CURRENT,
             PeerCapabilities::phase1_default(),
@@ -163,14 +164,14 @@ impl MeshDropServer {
         bind_addr: SocketAddr,
         identity: &CertificateBundle,
         local_device: DeviceInfo,
-        allowed_peer_fingerprint: Option<DeviceId>,
+        peer_policy: impl Into<PeerPolicy>,
         limits: SessionLimits,
     ) -> Result<Self, TransportError> {
         Self::bind_with_config(
             bind_addr,
             identity,
             local_device,
-            allowed_peer_fingerprint,
+            peer_policy,
             limits,
             ProtocolVersion::CURRENT,
             PeerCapabilities::phase2_default(),
@@ -187,14 +188,15 @@ impl MeshDropServer {
         bind_addr: SocketAddr,
         identity: &CertificateBundle,
         local_device: DeviceInfo,
-        allowed_peer_fingerprint: Option<DeviceId>,
+        peer_policy: impl Into<PeerPolicy>,
         limits: SessionLimits,
         local_version: ProtocolVersion,
         local_capabilities: PeerCapabilities,
         buffer_budget: Arc<ChunkBufferBudget>,
     ) -> Result<Self, TransportError> {
         local_capabilities.validate()?;
-        let server_config = build_server_config(identity, allowed_peer_fingerprint)?;
+        let peer_policy: PeerPolicy = peer_policy.into();
+        let server_config = build_server_config(identity, peer_policy.clone())?;
         let endpoint = quinn::Endpoint::server(server_config, bind_addr)?;
         info!(
             addr = %endpoint.local_addr()?,
@@ -210,6 +212,7 @@ impl MeshDropServer {
             local_version,
             codec: FrameCodec::default(),
             admission: AdmissionController::with_buffer_budget(limits, buffer_budget),
+            peer_policy,
         })
     }
 
@@ -222,7 +225,7 @@ impl MeshDropServer {
         bind_addr: SocketAddr,
         identity: &CertificateBundle,
         local_device: DeviceInfo,
-        allowed_peer_fingerprint: Option<DeviceId>,
+        peer_policy: impl Into<PeerPolicy>,
         limits: SessionLimits,
         local_version: ProtocolVersion,
         local_capabilities: PeerCapabilities,
@@ -232,7 +235,7 @@ impl MeshDropServer {
             bind_addr,
             identity,
             local_device,
-            allowed_peer_fingerprint,
+            peer_policy,
             limits,
             local_version,
             local_capabilities,
@@ -326,6 +329,7 @@ impl MeshDropServer {
             admission: self.admission.clone(),
             local_version: self.local_version,
             limits,
+            peer_policy: self.peer_policy.clone(),
             _guard: guard,
         }))
     }
@@ -390,6 +394,7 @@ impl MeshDropServer {
 
                     handled_count += 1;
                     let admission = self.admission.clone();
+                    let peer_policy = self.peer_policy.clone();
                     let local_device = self.local_device.clone();
                     let local_capabilities = self.local_capabilities.clone();
                     let local_version = self.local_version;
@@ -432,6 +437,7 @@ impl MeshDropServer {
                             admission,
                             local_version,
                             limits,
+                            peer_policy,
                             _guard: guard,
                         };
 
@@ -524,6 +530,7 @@ impl MeshDropServer {
 
                     handled_count += 1;
                     let admission = self.admission.clone();
+                    let peer_policy = self.peer_policy.clone();
                     let local_device = self.local_device.clone();
                     let local_capabilities = self.local_capabilities.clone();
                     let local_version = self.local_version;
@@ -565,6 +572,7 @@ impl MeshDropServer {
                             admission,
                             local_version,
                             limits,
+                            peer_policy,
                             _guard: guard,
                         };
 
@@ -652,10 +660,24 @@ pub struct ManagedPeerSession {
     admission: AdmissionController,
     local_version: ProtocolVersion,
     limits: SessionLimits,
+    peer_policy: PeerPolicy,
     _guard: SessionGuard,
 }
 
 impl ManagedPeerSession {
+    /// Re-evaluates the server [`PeerPolicy`] against live trust state, so a peer revoked after
+    /// its TLS handshake (or between transfers) cannot start a new offer or resume.
+    ///
+    /// # Errors
+    /// Returns [`TransportError::PeerNotTrusted`] and closes the connection when refused.
+    pub fn ensure_peer_admitted(&self) -> Result<(), TransportError> {
+        if let Err(rejection) = self.peer_policy.admits(&self.inner.peer_device_id) {
+            self.inner.close(b"peer not trusted");
+            return Err(TransportError::PeerNotTrusted(rejection.to_string()));
+        }
+        Ok(())
+    }
+
     /// Returns the authenticated peer's certificate [`DeviceId`].
     #[must_use]
     pub const fn peer_device_id(&self) -> DeviceId {
@@ -689,8 +711,19 @@ impl ManagedPeerSession {
         F: FnOnce(DeviceInfo, TransferOffer) -> Fut,
         Fut: Future<Output = Result<(), Option<String>>>,
     {
+        self.ensure_peer_admitted()?;
+        let policy = self.peer_policy.clone();
+        let peer = self.inner.peer_device_id;
+        let gated = move |info, offer| {
+            let fut = approve(info, offer);
+            async move {
+                fut.await?;
+                // Re-check after (possibly long) interactive approval: revocation wins.
+                policy.admits(&peer).map_err(|r| Some(r.to_string()))
+            }
+        };
         self.inner
-            .handle_receiver_offer_internal(self.local_version, self.limits, shutdown_rx, approve)
+            .handle_receiver_offer_internal(self.local_version, self.limits, shutdown_rx, gated)
             .await
     }
 
@@ -732,6 +765,17 @@ impl ManagedPeerSession {
         F: FnOnce(DeviceInfo, TransferOffer) -> Fut,
         Fut: Future<Output = Result<(), Option<String>>>,
     {
+        // Covers both new offers and resume requests on this connection.
+        self.ensure_peer_admitted()?;
+        let policy = self.peer_policy.clone();
+        let peer = self.inner.peer_device_id;
+        let gated = move |info, offer| {
+            let fut = approve(info, offer);
+            async move {
+                fut.await?;
+                policy.admits(&peer).map_err(|r| Some(r.to_string()))
+            }
+        };
         handle_receiver_transfer(
             &self.inner.connection,
             &self.inner.codec,
@@ -743,7 +787,7 @@ impl ManagedPeerSession {
             self.limits,
             storage,
             shutdown_rx,
-            approve,
+            gated,
             control_rx,
             progress_tx,
         )
@@ -1428,7 +1472,9 @@ impl PeerConnection {
     }
 }
 
-fn extract_peer_device_id(connection: &quinn::Connection) -> Result<DeviceId, TransportError> {
+pub(crate) fn extract_peer_device_id(
+    connection: &quinn::Connection,
+) -> Result<DeviceId, TransportError> {
     let identity = connection
         .peer_identity()
         .ok_or(TransportError::PeerIdentityMissing)?;
@@ -1436,5 +1482,5 @@ fn extract_peer_device_id(connection: &quinn::Connection) -> Result<DeviceId, Tr
         .downcast::<Vec<CertificateDer<'static>>>()
         .map_err(|_| TransportError::PeerIdentityMissing)?;
     let leaf = certs.first().ok_or(TransportError::PeerIdentityMissing)?;
-    Ok(DeviceId::from_certificate_der(leaf.as_ref()))
+    crate::cert::device_id_from_certificate(leaf)
 }

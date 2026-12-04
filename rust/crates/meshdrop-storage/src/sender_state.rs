@@ -321,6 +321,31 @@ impl SenderStateStore {
         Ok(record)
     }
 
+    /// Lists every valid saved sender record (newest first). Corrupt or foreign files are skipped
+    /// so one damaged record never hides the others.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::Io`] if the state directory cannot be enumerated.
+    pub fn list(&self) -> Result<Vec<SenderTransferRecord>, StorageError> {
+        let mut records = Vec::new();
+        for entry in self.state_dir.entries()? {
+            let Ok(name) = entry?.file_name().into_string() else {
+                continue;
+            };
+            let Some(hex) = name.strip_suffix(".sender.cbor") else {
+                continue;
+            };
+            let Ok(transfer_id) = TransferId::from_hex(hex) else {
+                continue;
+            };
+            if let Ok(record) = self.load(transfer_id) {
+                records.push(record);
+            }
+        }
+        records.sort_by_key(|r| std::cmp::Reverse(r.saved_at_unix_ms));
+        Ok(records)
+    }
+
     /// Removes the saved sender record cleanly upon terminal completion or cancellation.
     ///
     /// # Errors

@@ -28,13 +28,32 @@ pub const MAX_FILES_PER_OFFER: usize = 1_024;
 /// Domain-separation prefix for MeshDrop Canonical Offer Preimage v1 (`MDCO-v1`).
 pub const CANONICAL_OFFER_DOMAIN_V1: &[u8; 18] = b"MESHDROP-OFFER-V1\0";
 
-/// Cryptographic 32-byte device identifier derived from the BLAKE3 digest of a
-/// device's DER-encoded X.509 certificate.
+/// BLAKE3 key-derivation context for Phase 3 SPKI-anchored device identities (`ADR-0008`).
+///
+/// The domain separation guarantees an SPKI-derived [`DeviceId`] can never collide with a
+/// legacy Phase 1–2.1 full-certificate hash, so the two schemes are never silently interchangeable.
+pub const DEVICE_ID_SPKI_CONTEXT: &str = "MeshDrop 2026-11 device-id SubjectPublicKeyInfo v2";
+
+/// Cryptographic 32-byte device identifier.
+///
+/// Since Phase 3 (`ADR-0008`) the canonical derivation is
+/// `BLAKE3-derive_key(DEVICE_ID_SPKI_CONTEXT, SubjectPublicKeyInfo DER)`, which binds the identity
+/// to the device keypair rather than to a particular X.509 wrapper certificate, so certificates
+/// may be re-issued (validity, SAN, serial) without changing the device's identity.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct DeviceId([u8; 32]);
 
 impl DeviceId {
-    /// Derives a [`DeviceId`] by hashing a DER-encoded certificate with BLAKE3.
+    /// Derives the canonical Phase 3 [`DeviceId`] from a DER-encoded `SubjectPublicKeyInfo`.
+    #[must_use]
+    pub fn from_spki_der(spki_der: &[u8]) -> Self {
+        Self(blake3::derive_key(DEVICE_ID_SPKI_CONTEXT, spki_der))
+    }
+
+    /// Legacy Phase 1–2.1 derivation hashing the full DER certificate with BLAKE3.
+    ///
+    /// Retained only for diagnostics and migration tooling; runtime identity verification uses
+    /// [`DeviceId::from_spki_der`] exclusively.
     #[must_use]
     pub fn from_certificate_der(der: &[u8]) -> Self {
         let hash = blake3::hash(der);
@@ -715,7 +734,7 @@ pub fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn decode_hex_fixed<const N: usize>(input: &str) -> Result<[u8; N], CoreError> {
+pub(crate) fn decode_hex_fixed<const N: usize>(input: &str) -> Result<[u8; N], CoreError> {
     let cleaned: String = input
         .chars()
         .filter(|&c| c != ':' && c != '-' && !c.is_ascii_whitespace())
@@ -766,6 +785,15 @@ mod tests {
             .collect::<Vec<_>>()
             .join(":");
         assert_eq!(DeviceId::from_hex(&colon_formatted), Ok(id));
+    }
+
+    #[test]
+    fn spki_device_id_is_domain_separated_from_legacy_hash() {
+        let spki = b"example-spki-der";
+        let spki_id = DeviceId::from_spki_der(spki);
+        assert_eq!(spki_id, DeviceId::from_spki_der(spki));
+        assert_ne!(spki_id, DeviceId::from_certificate_der(spki));
+        assert_ne!(spki_id, DeviceId::from_spki_der(b"other-spki-der"));
     }
 
     #[test]

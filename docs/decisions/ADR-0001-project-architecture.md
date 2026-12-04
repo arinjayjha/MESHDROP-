@@ -45,5 +45,5 @@ We adopt a **monorepo** (`android/`, `rust/`, `docs/`, `infrastructure/`, `scrip
 ## Consequences
 
 - All protocol, networking, and file-transfer logic will live exclusively in `rust/crates/`.
-- Android (`android/`) will remain a thin, reactive MVVM UI + OS-integration layer (CameraX, NSD, Room, WorkManager, Foreground Service).
+- Android (`android/`) will remain a thin, reactive MVVM UI + OS-integration layer (CameraX, NSD, Room, WorkManager, Foreground Service). *(As built in Phases 4–6: mDNS moved into the Rust engine and WorkManager was not needed; see ADR-0009.)*
 - Rust toolchain (`rustup` stable) and Android NDK must be installed in the development environment before Phase 1 and Phase 4 respectively.

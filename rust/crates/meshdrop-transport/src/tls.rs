@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use meshdrop_core::DeviceId;
+use meshdrop_core::{DeviceId, TrustResolver, TrustStatus};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls13_signature, CryptoProvider};
@@ -15,10 +15,137 @@ use rustls::{
     PeerIncompatible, SignatureScheme,
 };
 
-use crate::{CertificateBundle, TransportError};
+use crate::{device_id_from_certificate, CertificateBundle, TransportError};
 
-/// Application-Layer Protocol Negotiation (ALPN) token for MeshDrop v1.
-pub const MESHDROP_ALPN: &[u8] = b"meshdrop/1";
+/// Application-Layer Protocol Negotiation (ALPN) token for MeshDrop transfer connections.
+///
+/// `meshdrop/2` marks the Phase 3 SPKI identity scheme (`ADR-0008`): peers still using the
+/// Phase 1–2.1 full-certificate `DeviceId` (`meshdrop/1`) fail ALPN negotiation explicitly
+/// instead of failing later with confusing fingerprint mismatches.
+pub const MESHDROP_ALPN: &[u8] = b"meshdrop/2";
+
+/// ALPN token for dedicated pairing connections, which never carry transfer traffic.
+pub const MESHDROP_PAIRING_ALPN: &[u8] = b"meshdrop-pair/1";
+
+/// Policy deciding which authenticated client certificates a server accepts.
+#[derive(Debug, Clone)]
+pub enum PeerPolicy {
+    /// Accept any client proving possession of a well-formed certificate's key; authorization
+    /// is deferred to the per-offer approval callback (interactive receivers).
+    AnyAuthenticated,
+    /// Accept only this exact SPKI identity.
+    Pinned(DeviceId),
+    /// Accept only peers the resolver reports as [`TrustStatus::Trusted`], re-evaluated live on
+    /// every handshake and before every transfer (pair/revoke without restarting).
+    Trusted(Arc<dyn TrustResolver>),
+}
+
+impl PeerPolicy {
+    /// Checks `peer` against this policy using live trust state.
+    ///
+    /// # Errors
+    /// Returns [`PeerRejection`] when the policy refuses the peer.
+    pub fn admits(&self, peer: &DeviceId) -> Result<(), PeerRejection> {
+        match self {
+            Self::AnyAuthenticated => Ok(()),
+            Self::Pinned(expected) if expected == peer => Ok(()),
+            Self::Pinned(expected) => Err(PeerRejection::NotPinned {
+                expected: *expected,
+                actual: *peer,
+            }),
+            Self::Trusted(resolver) => match resolver.trust_status(peer) {
+                TrustStatus::Trusted => Ok(()),
+                status => Err(PeerRejection::NotTrusted {
+                    peer: *peer,
+                    status,
+                }),
+            },
+        }
+    }
+
+    /// Returns the trust resolver if this policy is [`PeerPolicy::Trusted`].
+    #[must_use]
+    pub fn resolver(&self) -> Option<&Arc<dyn TrustResolver>> {
+        match self {
+            Self::Trusted(resolver) => Some(resolver),
+            _ => None,
+        }
+    }
+}
+
+impl From<Option<DeviceId>> for PeerPolicy {
+    fn from(pin: Option<DeviceId>) -> Self {
+        pin.map_or(Self::AnyAuthenticated, Self::Pinned)
+    }
+}
+
+impl From<DeviceId> for PeerPolicy {
+    fn from(pin: DeviceId) -> Self {
+        Self::Pinned(pin)
+    }
+}
+
+impl From<Arc<dyn TrustResolver>> for PeerPolicy {
+    fn from(resolver: Arc<dyn TrustResolver>) -> Self {
+        Self::Trusted(resolver)
+    }
+}
+
+/// Reason a peer was refused by a [`PeerPolicy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerRejection {
+    /// Peer identity differs from the pinned identity.
+    NotPinned {
+        /// Pinned identity.
+        expected: DeviceId,
+        /// Presented identity.
+        actual: DeviceId,
+    },
+    /// Peer is unknown or revoked in the trust store.
+    NotTrusted {
+        /// Presented identity.
+        peer: DeviceId,
+        /// Current trust status.
+        status: TrustStatus,
+    },
+}
+
+impl fmt::Display for PeerRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotPinned { expected, actual } => write!(
+                f,
+                "peer certificate fingerprint mismatch: expected {expected}, got {actual}"
+            ),
+            Self::NotTrusted { peer, status } => {
+                write!(f, "peer {peer} is not trusted (status: {status})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PeerRejection {}
+
+fn identity_of(end_entity: &CertificateDer<'_>) -> Result<DeviceId, TlsError> {
+    if end_entity.is_empty() {
+        return Err(TlsError::InvalidCertificate(CertificateError::BadEncoding));
+    }
+    device_id_from_certificate(end_entity)
+        .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadEncoding))
+}
+
+fn rejection_error(rejection: PeerRejection) -> TlsError {
+    match rejection {
+        PeerRejection::NotPinned { expected, actual } => {
+            TlsError::InvalidCertificate(CertificateError::Other(OtherError(Arc::new(
+                FingerprintMismatchError { expected, actual },
+            ))))
+        }
+        other @ PeerRejection::NotTrusted { .. } => {
+            TlsError::InvalidCertificate(CertificateError::Other(OtherError(Arc::new(other))))
+        }
+    }
+}
 
 /// Default QUIC idle timeout applied to Phase 1 connections.
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -70,11 +197,7 @@ impl ServerCertVerifier for PinnedServerCertVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
-        if end_entity.is_empty() {
-            return Err(TlsError::InvalidCertificate(CertificateError::BadEncoding));
-        }
-
-        let actual = DeviceId::from_certificate_der(end_entity.as_ref());
+        let actual = identity_of(end_entity)?;
         if actual != self.expected_fingerprint {
             return Err(TlsError::InvalidCertificate(CertificateError::Other(
                 OtherError(Arc::new(FingerprintMismatchError {
@@ -119,24 +242,18 @@ impl ServerCertVerifier for PinnedServerCertVerifier {
     }
 }
 
-/// Verifies client certificates during TLS 1.3 mutual authentication.
-///
-/// When `expected_fingerprint` is `Some`, only that pinned client certificate is accepted.
-/// When `None` (default Phase 1 receiver mode), any well-formed client certificate whose TLS 1.3
-/// handshake signature verifies cryptographically is accepted at the transport layer so that
-/// the receiver can display the authenticated sender `DeviceId` and decide on approval.
+/// Verifies client certificates during TLS 1.3 mutual authentication according to a
+/// [`PeerPolicy`]. Every accepted certificate must parse as X.509 and prove key possession via
+/// the TLS 1.3 handshake signature; the policy then decides on the SPKI-derived identity.
 #[derive(Debug)]
 struct MeshDropClientCertVerifier {
-    expected_fingerprint: Option<DeviceId>,
+    policy: PeerPolicy,
     provider: Arc<CryptoProvider>,
 }
 
 impl MeshDropClientCertVerifier {
-    fn new(expected_fingerprint: Option<DeviceId>, provider: Arc<CryptoProvider>) -> Self {
-        Self {
-            expected_fingerprint,
-            provider,
-        }
+    fn new(policy: PeerPolicy, provider: Arc<CryptoProvider>) -> Self {
+        Self { policy, provider }
     }
 }
 
@@ -159,19 +276,8 @@ impl ClientCertVerifier for MeshDropClientCertVerifier {
         _intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> Result<ClientCertVerified, TlsError> {
-        if end_entity.is_empty() {
-            return Err(TlsError::InvalidCertificate(CertificateError::BadEncoding));
-        }
-
-        if let Some(expected) = self.expected_fingerprint {
-            let actual = DeviceId::from_certificate_der(end_entity.as_ref());
-            if actual != expected {
-                return Err(TlsError::InvalidCertificate(CertificateError::Other(
-                    OtherError(Arc::new(FingerprintMismatchError { expected, actual })),
-                )));
-            }
-        }
-
+        let actual = identity_of(end_entity)?;
+        self.policy.admits(&actual).map_err(rejection_error)?;
         Ok(ClientCertVerified::assertion())
     }
 
@@ -207,7 +313,7 @@ impl ClientCertVerifier for MeshDropClientCertVerifier {
     }
 }
 
-/// Builds a Quinn [`quinn::ServerConfig`] enforcing TLS 1.3, `meshdrop/1` ALPN,
+/// Builds a Quinn [`quinn::ServerConfig`] enforcing TLS 1.3, `meshdrop/2` ALPN,
 /// and mandatory client certificate authentication.
 ///
 /// # Errors
@@ -215,11 +321,36 @@ impl ClientCertVerifier for MeshDropClientCertVerifier {
 /// the certificate/key pair or QUIC settings are invalid.
 pub fn build_server_config(
     identity: &CertificateBundle,
-    allowed_peer_fingerprint: Option<DeviceId>,
+    policy: impl Into<PeerPolicy>,
+) -> Result<quinn::ServerConfig, TransportError> {
+    build_server_config_with_alpn(identity, policy.into(), MESHDROP_ALPN)
+}
+
+/// Builds a Quinn server config for a dedicated pairing endpoint (`meshdrop-pair/1` ALPN).
+///
+/// Any client proving possession of its certificate key may connect; pairing authorization is
+/// enforced afterwards by the invite-secret proof.
+///
+/// # Errors
+/// Returns [`TransportError`] if the credentials or QUIC settings are invalid.
+pub fn build_pairing_server_config(
+    identity: &CertificateBundle,
+) -> Result<quinn::ServerConfig, TransportError> {
+    build_server_config_with_alpn(
+        identity,
+        PeerPolicy::AnyAuthenticated,
+        MESHDROP_PAIRING_ALPN,
+    )
+}
+
+fn build_server_config_with_alpn(
+    identity: &CertificateBundle,
+    policy: PeerPolicy,
+    alpn: &[u8],
 ) -> Result<quinn::ServerConfig, TransportError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let client_verifier = Arc::new(MeshDropClientCertVerifier::new(
-        allowed_peer_fingerprint,
+        policy,
         Arc::clone(&provider),
     ));
 
@@ -233,7 +364,7 @@ pub fn build_server_config(
         )
         .map_err(|e| TransportError::TlsConfig(e.to_string()))?;
 
-    tls_config.alpn_protocols = vec![MESHDROP_ALPN.to_vec()];
+    tls_config.alpn_protocols = vec![alpn.to_vec()];
 
     let quic_crypto = QuicServerConfig::try_from(tls_config)
         .map_err(|e| TransportError::QuicConfig(e.to_string()))?;
@@ -243,7 +374,7 @@ pub fn build_server_config(
     Ok(server_config)
 }
 
-/// Builds a Quinn [`quinn::ClientConfig`] enforcing TLS 1.3, `meshdrop/1` ALPN,
+/// Builds a Quinn [`quinn::ClientConfig`] enforcing TLS 1.3, `meshdrop/2` ALPN,
 /// server certificate fingerprint pinning, and client certificate presentation.
 ///
 /// # Errors
@@ -252,6 +383,25 @@ pub fn build_server_config(
 pub fn build_client_config(
     identity: &CertificateBundle,
     expected_server_fingerprint: DeviceId,
+) -> Result<quinn::ClientConfig, TransportError> {
+    build_client_config_with_alpn(identity, expected_server_fingerprint, MESHDROP_ALPN)
+}
+
+/// Builds a Quinn client config for joining a pairing host pinned to the invite's identity.
+///
+/// # Errors
+/// Returns [`TransportError`] if the credentials or QUIC settings are invalid.
+pub fn build_pairing_client_config(
+    identity: &CertificateBundle,
+    expected_host: DeviceId,
+) -> Result<quinn::ClientConfig, TransportError> {
+    build_client_config_with_alpn(identity, expected_host, MESHDROP_PAIRING_ALPN)
+}
+
+fn build_client_config_with_alpn(
+    identity: &CertificateBundle,
+    expected_server_fingerprint: DeviceId,
+    alpn: &[u8],
 ) -> Result<quinn::ClientConfig, TransportError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let server_verifier = Arc::new(PinnedServerCertVerifier::new(
@@ -270,7 +420,7 @@ pub fn build_client_config(
         )
         .map_err(|e| TransportError::TlsConfig(e.to_string()))?;
 
-    tls_config.alpn_protocols = vec![MESHDROP_ALPN.to_vec()];
+    tls_config.alpn_protocols = vec![alpn.to_vec()];
 
     let quic_crypto = QuicClientConfig::try_from(tls_config)
         .map_err(|e| TransportError::QuicConfig(e.to_string()))?;

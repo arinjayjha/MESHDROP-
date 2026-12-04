@@ -1,14 +1,17 @@
 //! Local development X.509 certificate generation and PEM loading.
 //!
-//! Note: Phase 1 uses self-signed PEM certificates and explicit fingerprint pinning
-//! for CLI/testing. Persistent device identity and QR-based pairing belong to Phase 3.
+//! Since Phase 3 every [`DeviceId`] is derived from the leaf certificate's
+//! `SubjectPublicKeyInfo` ([`device_id_from_certificate`]), so re-issuing a certificate for the
+//! same keypair never changes a device's identity. Persistent identities live in
+//! [`crate::identity`].
 
 use std::fs;
-use std::io::BufReader;
 use std::path::Path;
 
 use meshdrop_core::DeviceId;
+use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::ParsedCertificate;
 
 use crate::TransportError;
 
@@ -19,7 +22,7 @@ pub struct CertificateBundle {
     pub cert_chain: Vec<CertificateDer<'static>>,
     /// DER-encoded private key matching the leaf certificate.
     pub private_key: PrivateKeyDer<'static>,
-    /// BLAKE3 fingerprint of the leaf certificate DER bytes.
+    /// SPKI-anchored identity of the leaf certificate's public key.
     pub device_id: DeviceId,
 }
 
@@ -33,6 +36,17 @@ impl CertificateBundle {
             device_id: self.device_id,
         }
     }
+}
+
+/// Parses an X.509 end-entity certificate and derives its SPKI-anchored [`DeviceId`].
+///
+/// # Errors
+/// Returns [`TransportError::InvalidCredentials`] if the certificate is not valid X.509 DER.
+pub fn device_id_from_certificate(cert: &CertificateDer<'_>) -> Result<DeviceId, TransportError> {
+    let parsed = ParsedCertificate::try_from(cert)
+        .map_err(|e| TransportError::InvalidCredentials(format!("invalid certificate: {e}")))?;
+    let spki = parsed.subject_public_key_info();
+    Ok(DeviceId::from_spki_der(spki.as_ref()))
 }
 
 /// Generates a self-signed development X.509 certificate + PKCS#8 private key in PEM format
@@ -54,7 +68,7 @@ pub fn generate_self_signed_pem(
     let key_der = PrivateKeyDer::try_from(certified.key_pair.serialize_der())
         .map_err(|e| TransportError::InvalidCredentials(e.to_string()))?;
 
-    let device_id = DeviceId::from_certificate_der(cert_der.as_ref());
+    let device_id = device_id_from_certificate(&cert_der)?;
     let bundle = CertificateBundle {
         cert_chain: vec![cert_der],
         private_key: key_der,
@@ -117,8 +131,7 @@ pub fn load_pem_bytes(
     cert_pem: &[u8],
     key_pem: &[u8],
 ) -> Result<CertificateBundle, TransportError> {
-    let mut cert_reader = BufReader::new(cert_pem);
-    let cert_chain: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
+    let cert_chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| {
             TransportError::InvalidCredentials(format!("failed to parse PEM certs: {e}"))
@@ -127,14 +140,14 @@ pub fn load_pem_bytes(
     let leaf = cert_chain.first().ok_or_else(|| {
         TransportError::InvalidCredentials("no certificates found in PEM".to_string())
     })?;
-    let device_id = DeviceId::from_certificate_der(leaf.as_ref());
+    let device_id = device_id_from_certificate(leaf)?;
 
-    let mut key_reader = BufReader::new(key_pem);
-    let private_key = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|e| TransportError::InvalidCredentials(format!("failed to parse PEM key: {e}")))?
-        .ok_or_else(|| {
+    let private_key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| match e {
+        pem::Error::NoItemsFound => {
             TransportError::InvalidCredentials("no private key found in PEM".to_string())
-        })?;
+        }
+        e => TransportError::InvalidCredentials(format!("failed to parse PEM key: {e}")),
+    })?;
 
     Ok(CertificateBundle {
         cert_chain,

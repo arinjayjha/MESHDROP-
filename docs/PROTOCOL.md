@@ -1,8 +1,8 @@
 # MeshDrop Wire Protocol Specification
 
 **Current Implemented Version:** `1.1` (Phase 2 Control + Data Plane; backward-compatible with `1.0` Control Plane)  
-**ALPN Identifier:** `meshdrop/1`  
-**Last Updated:** 2026-11-28
+**ALPN Identifiers:** `meshdrop/2` (transfers, SPKI identity) · `meshdrop-pair/1` (pairing only)  
+**Last Updated:** 2026-12-04
 
 ---
 
@@ -18,7 +18,7 @@
 ## PART I — Transport & Control Protocol (`FrameCodec` + CBOR)
 
 ### 1. Transport & Framing
-- **Transport:** QUIC over UDP (`quinn`), encrypted with mandatory **TLS 1.3** (`rustls` + `ring`, ALPN `meshdrop/1`, TLS 1.2 disabled).
+- **Transport:** QUIC over UDP (`quinn`), encrypted with mandatory **TLS 1.3** (`rustls` + `ring`, ALPN `meshdrop/2`, TLS 1.2 disabled). Peer identity is `DeviceId = BLAKE3-derive_key("MeshDrop 2026-11 device-id SubjectPublicKeyInfo v2", SPKI_DER)` of the leaf certificate (Phase 3, `ADR-0008`); the ALPN bump from `meshdrop/1` marks this identity cutover.
 - **Control Stream Framing:** 4-byte big-endian `u32` payload length (`1 ..= 2,097,152` bytes / `2 MiB`, aligned with `MAX_MANIFEST_SIZE_BYTES`) checked **before** buffer allocation, followed by CBOR-encoded `ControlMessage`.
 
 ### 2. Capability Negotiation Model (`meshdrop-core::capabilities`)
@@ -120,3 +120,30 @@ Phase 2 peers advertise `PeerCapabilities::phase2_default()` (`supported_version
 - Resume binding requires authenticated TLS `DeviceId`, `transfer_id`, AND `canonical_offer_digest` (`MDCO-v1`) match; mismatched digests or missing/corrupt receiver manifests cause `TransferResumeResponse { resumable: false, .. }`.
 - Phase 2 / 2.1 data transfers require `FileMetadata.blake3_hash = Some(...)` on every offered file and valid filenames (`MAX_FILENAME_SEGMENT_BYTES = 255`); `TransferComplete` is emitted **only** after all files pass whole-file BLAKE3 verification, `sync_all()`, and transactional multi-file `finalize_transfer()` commit.
 - Note that multi-byte chunk/transfer totals in `TransferProgressEvent` track transfer-cumulative monotonically non-decreasing `verified_chunks` and `verified_bytes`, plus `completed_files` increments including `0`-byte empty files.
+
+---
+
+## PART III — Phase 3 Pairing Protocol (`meshdrop-pair/1`)
+
+### 8. Invite Format
+`meshdrop://pair?v=1&id=<64-hex host DeviceId>&s=<64-hex 256-bit secret>&exp=<unix ms>&n=<percent-encoded name>&a=<ip:port>` (`a` repeated up to 4 times). URIs are capped at 1024 bytes; duplicated parameters, unknown versions, invalid addresses, and over-long names are rejected; unknown keys are ignored. Address hints are untrusted.
+
+### 9. Exchange
+1. Joiner opens QUIC/TLS 1.3 with ALPN `meshdrop-pair/1`, pinning the server SPKI identity to `id`. The host accepts any client that proves key possession.
+2. Both sides derive `cb = TLS-Exporter("EXPORTER-meshdrop-pairing-v1", "", 32)`.
+3. Joiner → host on the first bidi stream: `PairingMessage::Request { invite_version, device: DeviceInfo, proof }`, where `proof = BLAKE3-keyed(secret, "MESHDROP-PAIR-V1\0" || 0x4A || host_id || joiner_id || cb)` and `device.device_id` must equal the joiner's TLS identity.
+4. Host verifies in constant time, burns the invite, persists the joiner as `Trusted`, and replies `PairingMessage::Response { accepted: true, device, proof }` with role byte `0x48`; the joiner verifies and persists the host. Failures reply `accepted: false` with a reason; 3 failures burn the invite.
+5. Frames: 4-byte big-endian length (`1 ..= 16 KiB`) + CBOR `PairingMessage`. Per-attempt deadline 10 s; invite TTL default 120 s.
+6. **Receive-port exchange (Phase 4, backward compatible):** `Request` and `Response` carry an optional `transfer_port: u16` (`#[serde(default)]`; older peers omit it). Each side records the peer as `<observed remote IP>:<transfer_port>`, the peer's *receiver* address, instead of the ephemeral pairing socket. A missing port records no address hint.
+
+---
+
+## PART IV — Phase 5 LAN Discovery (mDNS / DNS-SD)
+
+### 10. Service Record
+- Service type `_meshdrop._udp.local.`; instance name = `<display name> <short id>`, host `meshdrop-<short id>.local.`; port = the receiver's QUIC port (default `47820` on Android).
+- TXT: `id=<64-hex DeviceId>`, `name=<display name>` (control characters and `=` removed, ≤ 63 bytes), `v=2` (matches ALPN `meshdrop/2`). Records with a missing or malformed `id`, an unknown `v`, or our own id are ignored.
+- Implementation: `meshdrop-transport::discovery` (`mdns-sd`, no default features), started via `MeshDropNode::start_discovery(advertise)`. Browsing without advertising is supported; the Android app holds a Wi-Fi `MulticastLock` while discovery runs.
+
+### 11. Trust Semantics
+Discovery results are **unauthenticated hints**. A `Found` event only supplies candidate addresses. Every connection still pins the peer's SPKI identity in TLS, so a spoofed advert can cause at most a failed connection attempt, never a transfer to the wrong device. Addresses seen for *paired* peers replace the trust store's `address_hints` (sanitized, ≤ 4). The advert exposes the device name and id to the local network (see `THREAT_MODEL.md`), and *Visible on the network* turns advertising off.

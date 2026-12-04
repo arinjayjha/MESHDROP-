@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lint>
+    <!-- UniFFI's generated cleaner probes java.lang.ref.Cleaner with Class.forName and falls back
+         to JNA's cleaner below API 33, so these calls are guarded at runtime. -->
+    <issue id="NewApi">
+        <ignore path="**/generated/source/uniffi/**" />
+        <ignore regexp="java\.lang\.ref\.Cleaner" />
+    </issue>
+</lint>

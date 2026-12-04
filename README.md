@@ -4,113 +4,135 @@
 
 MeshDrop is an open-source, peer-to-peer file-sharing application that transfers files directly between nearby devices over the local network without uploading them to a central cloud service.
 
-> **Project Status:** Phase 2.1 Stabilized (Hardened File-Transfer Engine Ready for Phase 3 Approval) — Peer-to-peer chunked multi-file transfers over QUIC + TLS 1.3 mTLS (`Protocol v1.1`) with per-chunk and whole-file BLAKE3 verification, `#![forbid(unsafe_code)]` handle-relative storage safety (`cap-std` + `fs4`), positional MAC-authenticated chunk index sidecars (`.chunks.idx`), transactional multi-file finalization & crash recovery, ordered cancellation handshake, `ChunkBufferBudget` (`32 MiB` global cap) + bounded QUIC windows, and cross-process pause/resume (`meshdrop-cli`). Phase 3 (SPKI Identity, QR Pairing & Dynamic Trust Store; see [ADR-0008](docs/decisions/ADR-0008-phase3-identity-spki-and-dynamic-trust-store.md)) begins upon explicit approval.
+> **Project Status:** Phases 0–8 complete. That covers the hardened Rust transfer engine, SPKI device identity, QR pairing and the live trust store; the native Android app (Kotlin/Compose over UniFFI) with mDNS discovery, a background receive service and notifications; Room history with crash/restart recovery; and CI/CD with `cargo audit` and release builds. Phase 9 (more platforms, Wi-Fi Direct, relay) is future work. Measurements that need physical phones (Wi-Fi throughput, battery) are listed as open items in [PERFORMANCE.md](docs/PERFORMANCE.md).
 
 ---
 
 ## Problem Statement
 
-Most convenient cross-device file-sharing tools either route data through remote cloud servers (introducing privacy exposure, upload/download bottlenecks, and internet dependency) or rely on fragile, platform-locked protocols. MeshDrop solves this by combining:
+Most convenient cross-device file-sharing tools either route data through remote cloud servers (privacy exposure, upload/download bottlenecks, internet dependency) or rely on fragile, platform-locked protocols. MeshDrop combines:
 
-- **Direct Local Transfers:** Devices communicate directly over the local network using QUIC + TLS 1.3.
-- **No Central Server:** Zero cloud storage or relay servers required for local transfers.
-- **Cross-Platform Core:** A shared Rust engine powers both desktop CLI tools and native mobile clients via UniFFI.
+- **Direct Local Transfers:** devices talk directly over the LAN using QUIC + TLS 1.3.
+- **No Central Server:** no cloud storage or relay servers for local transfers.
+- **Cross-Platform Core:** one Rust engine powers the desktop CLI and the native Android app via UniFFI.
 
 ## Features
 
-### Implemented (Phase 1–2.1)
-- Encrypted QUIC transport (`quinn`, bounded `4 MiB` stream / `16 MiB` connection windows) with mandatory TLS 1.3 mutual authentication (`rustls`, ALPN `meshdrop/1`) and X.509 certificate fingerprint pinning
-- Deterministic `MDCO-v1` offer digests, `Transfer` state machine, strict control message validation (`TransferOffer`, `TransferProgress`, `TransferResumeRequest`, `TransferResumeResponse`), and explicit capability negotiation (`Protocol v1.0` control + `v1.1` data plane)
-- Chunked unidirectional QUIC file streams (`MDF1`/`MDC1`/`MDE1`), bounded concurrency (up to `4` parallel file streams), global `ChunkBufferBudget` (`32 MiB` shared across transfers & storage queues), payload-only inactivity timeout tracking, and ordered control-before-reset cancellation (`QUIC_RESET_CANCELLED`)
-- Handle-relative, symlink/junction-safe `meshdrop-storage` engine (`cap-std` + `fs4` + Win32 `FILE_FLAG_OPEN_REPARSE_POINT`), compact `manifest.cbor` + `O(1)`-memory `MDCI v1` `.chunks.idx` sidecars supporting full `64 GiB`/`256 GiB` transfers, atomic staging quota reservations (`QuotaCoordinator`), transactional multi-file `finalize_transfer()` with pre-commit intent, and non-overwriting commits (`file (1).ext` <= `255` UTF-8 bytes)
-- Full pause, abrupt-disconnect, crash-recovery, and process-restart resume using receiver verified-chunk bitmaps and handle-pinned `SenderStateStore` (`<transfer_id>.sender.cbor`)
-- Standalone `meshdrop-cli` (`keygen`, `receive`, `send --file ...`, `resume --transfer-id ...`) with live progress/throughput/ETA reporting and Ctrl+C clean pause
+### Engine & CLI (Phases 1–3)
+- Encrypted QUIC transport (`quinn`, bounded `4 MiB` stream / `16 MiB` connection windows) with mandatory TLS 1.3 mutual authentication (`rustls`, ALPN `meshdrop/2`).
+- Deterministic `MDCO-v1` offer digests, a `Transfer` state machine, strict control-message validation and explicit capability negotiation.
+- Chunked QUIC file streams (`MDF1`/`MDC1`/`MDE1`), up to 4 parallel file streams, a global `32 MiB` chunk-buffer budget and ordered cancellation.
+- Handle-relative, symlink/junction-safe storage (`cap-std` + `fs4`), `64 GiB`/`256 GiB` transfer support, per-chunk + whole-file BLAKE3 and non-overwriting atomic commits.
+- Pause, disconnect, crash and process-restart resume.
+- Persistent public-key (SPKI) device identity, QR/link pairing with channel-bound one-time secrets, and a trust store whose revocations take effect immediately (`ADR-0008`).
+- `meshdrop-cli`: `identity`, `pair host|join`, `trust`, `receive`, `send --to <device>`, `resume`.
 
-### Planned (Phases 3–9)
-- QR-code pairing, persistent trusted devices, and revocation (Phase 3)
-- Native Kotlin / Jetpack Compose Android app via UniFFI (Phase 4)
-- Automatic nearby device discovery via mDNS / Android NSD (Phase 5)
+### Android App (Phases 4–6)
+- Pair by showing or scanning a QR code (CameraX + ZXing; pasting the link also works) and check the fingerprint on both screens.
+- Find paired devices automatically over mDNS. Discovery results are only hints; identity is always verified by TLS.
+- Send from the in-app picker or Android's share sheet, with a note. Pause, resume (also after an app restart) and cancel.
+- Receive in a foreground service with notifications that carry Accept/Decline actions. Optional auto-accept for paired devices.
+- Received files are saved to `Downloads/MeshDrop` via MediaStore, with no storage permission.
+- Transfer history in Room. Transfers cut off by a crash show as *Interrupted*. Offers are declined automatically when storage is low.
+- Manage devices: rename, revoke, forget.
+
+### Production Readiness (Phases 7–8)
+- GitHub Actions: fmt/clippy, tests on Linux, Windows and macOS, `cargo audit`, Android build + unit tests + lint, and tagged releases (CLI binaries + APK + checksums).
+- A Phase 7 performance and security report, architecture diagrams, an API reference, the database schema and a deployment guide.
 
 ## Technology Stack
 
-### Rust Core Engine
-- **Language:** Rust (stable toolchain, 2021 edition, `#![forbid(unsafe_code)]`)
-- **Async Runtime:** Tokio
-- **Transport:** Quinn (QUIC) + `rustls` (TLS 1.3, `ring` provider)
-- **Integrity:** BLAKE3
-- **Serialization:** Serde + CBOR (`ciborium`) with 4-byte length-prefixed framing
-- **CLI:** `clap` + `tracing-subscriber`
-- **FFI (Phase 4):** UniFFI (Kotlin–Rust interoperability)
-
-### Android Application (Phase 4+)
-- **Language & UI:** Kotlin, Jetpack Compose
-- **Architecture:** MVVM with Clean Architecture layers (`app`, `core`, `features`, `data`)
-- **Platform APIs:** CameraX, Android NSD, Room, WorkManager, Coroutines & Flow
+| Layer | Technology |
+|---|---|
+| Engine | Rust (stable, `forbid(unsafe_code)` except the UniFFI glue crate), Tokio, Quinn (QUIC), rustls (TLS 1.3, `ring`), BLAKE3, Serde + CBOR, `mdns-sd` |
+| FFI | UniFFI 0.33 (Kotlin bindings generated at build time, JNA) |
+| Android | Kotlin 2.1, Jetpack Compose (Material 3), ViewModel + StateFlow, Navigation, Room, DataStore, CameraX, ZXing; min SDK 29, target SDK 35 |
+| Build/CI | Cargo, cargo-ndk, Gradle 8.11 (AGP 8.7), GitHub Actions |
 
 ## Architecture Overview
 
 ```text
 MeshDrop/
-├── android/          # Native Kotlin/Compose Android app (Phase 4+)
-├── rust/             # Shared Rust engine (Cargo workspace)
-│   └── crates/
-│       ├── meshdrop-core       # Domain types, Transfer state machine, chunks/bitmaps, MDCO-v1 (Phase 1–2)
-│       ├── meshdrop-protocol   # CBOR control (v1.1) & binary data-plane MDF1/MDC1/MDE1 (Phase 1–2)
-│       ├── meshdrop-transport  # Quinn QUIC + rustls TLS 1.3 mTLS & Phase 2 transfer engine (Phase 1–2)
-│       ├── meshdrop-storage    # Zero-unsafe cap-std/fs4 staging, manifests, BLAKE3 commit (Phase 2)
-│       ├── meshdrop-ffi        # UniFFI bindings (Phase 4 stub)
-│       └── meshdrop-cli        # Standalone CLI keygen/receive/send/resume (Phase 1–2)
-├── docs/             # Architecture, protocol, security, threat model, ADRs, logs
-├── infrastructure/   # CI/CD helpers (future)
-└── scripts/          # Build and verification scripts
+├── android/                # Native Android app
+│   ├── core/               #   libmeshdrop_ffi.so + generated bindings + MeshDropEngine (Flows)
+│   ├── data/               #   Room history, settings, staging/publishing, coordinator, discovery
+│   ├── features/           #   Compose screens + ViewModels
+│   └── app/                #   Application, Activity, foreground service, notifications
+├── rust/crates/
+│   ├── meshdrop-core       # Domain types, state machine, chunks, MDCO-v1, SPKI ids, pairing invites
+│   ├── meshdrop-protocol   # CBOR control, data-plane framing, pairing messages
+│   ├── meshdrop-transport  # QUIC + mTLS, transfer engine, pairing endpoints, mDNS discovery
+│   ├── meshdrop-storage    # Staging, manifests, atomic commit, trust store, sender resume state
+│   ├── meshdrop-ffi        # UniFFI MeshDropNode API used by Android
+│   ├── meshdrop-cli        # Desktop CLI
+│   └── uniffi-bindgen      # Binding generator (build tool)
+├── docs/                   # Architecture, protocol, security, schema, API, ADRs, logs
+├── scripts/                # verify.sh / verify.ps1 / build-android.sh
+└── .github/workflows/      # rust.yml, android.yml, release.yml
 ```
+
+See [ARCHITECTURE.md](docs/ARCHITECTURE.md) for component and sequence diagrams.
 
 ## Development Setup & Verification
 
 ### Prerequisites
-- **Git** 2.x+
-- **Rust** stable toolchain (`1.85+`) via [rustup](https://rustup.rs/) (`rustc`, `cargo`, `rustfmt`, `clippy`)
-- **Android Studio / Android SDK + NDK** (required starting in Phase 4)
+- Rust stable via [rustup](https://rustup.rs/) (`rustfmt`, `clippy`)
+- For Android: JDK 17+, the Android SDK (platform 35) with NDK `28.2.13676358`, `cargo install cargo-ndk`, and
+  `rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android`
 
 ### Build, Lint, and Test
-```powershell
+```bash
+scripts/verify.sh          # everything (Windows: powershell -File scripts/verify.ps1)
+scripts/verify.sh --rust-only
+
+# or step by step
 cd rust
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace
-```
+cargo test --workspace --all-targets
+cargo audit --deny warnings
 
-### Quick CLI Demo (Two Terminals on One Machine or Two LAN PCs)
+cd ../android
+./gradlew assembleDebug testDebugUnitTest lintDebug   # builds the Rust .so for 3 ABIs automatically
+```
+The debug APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`. Signing and releases are covered in [DEPLOYMENT.md](docs/DEPLOYMENT.md).
+
+### Try It on Two Phones
+1. Install the APK on both phones and join the same Wi-Fi network.
+2. On phone A, tap **Show QR**. On phone B, tap **Scan**, scan the code, check the fingerprint and tap **Pair**.
+3. On phone A, turn on **Receive files**. On phone B, tap **Send**, pick files, choose phone A and send.
+4. Phone A gets a notification with **Accept** / **Decline**. Accepted files land in `Downloads/MeshDrop`.
+
+### Quick CLI Demo (Two Terminals or Two LAN PCs)
 ```powershell
 cd rust
 cargo build --release -p meshdrop-cli
+$cli = ".\target\release\meshdrop-cli.exe"
 
-# 1. Generate development certificates & print fingerprints
-.\target\release\meshdrop-cli.exe keygen --cert receiver.crt --key receiver.key --name "Receiver"
-.\target\release\meshdrop-cli.exe keygen --cert sender.crt --key sender.key --name "Sender"
+# 1. Device A (receiver): show a pairing QR code / link (valid 120 s)
+& $cli pair host --name "Laptop"
 
-# 2. Terminal 1 — Start receiver storing accepted transfers into .\received
-.\target\release\meshdrop-cli.exe receive --bind 0.0.0.0:4242 --cert receiver.crt --key receiver.key --destination .\received
+# 2. Device B (sender): join using the printed meshdrop://pair?... link (or scan the QR)
+& $cli pair join "meshdrop://pair?v=1&id=..." --name "Desktop"
 
-# 3. Terminal 2 — Send one or more files (using Receiver's printed fingerprint)
-.\target\release\meshdrop-cli.exe send --connect 127.0.0.1:4242 --cert sender.crt --key sender.key --peer-fingerprint <RECEIVER_FINGERPRINT> --file .\movie.mp4 --file .\notes.txt
+# 3. Device A: receive from paired devices only (unknown/revoked devices are refused at TLS)
+& $cli receive --name "Laptop" --destination .\received
 
-# 4. If paused (Ctrl+C) or interrupted mid-transfer, resume from missing chunks cleanly
-.\target\release\meshdrop-cli.exe resume --connect 127.0.0.1:4242 --cert sender.crt --key sender.key --transfer-id <TRANSFER_ID_HEX>
+# 4. Device B: send to the paired device by name
+& $cli send --to "Laptop" --connect <A_IP>:4242 --file .\movie.mp4 --file .\notes.txt
+
+# 5. Resume after Ctrl+C / interruption, manage trust
+& $cli resume --transfer-id <TRANSFER_ID_HEX> --connect <A_IP>:4242
+& $cli trust list
+& $cli trust revoke "Desktop"
 ```
+Profiles (device key + `trust.cbor`) live in `%APPDATA%\MeshDrop` (or `~/.config/meshdrop`); override with `--home <DIR>` or `MESHDROP_HOME`. The CLI and the Android app use the same protocol and can pair with each other.
 
 ## Documentation
 
-- [Documentation Index](docs/README.md)
-- [Architecture](docs/ARCHITECTURE.md)
-- [System Design](docs/SYSTEM_DESIGN.md)
-- [Wire Protocol](docs/PROTOCOL.md)
-- [Security Architecture](docs/SECURITY.md)
-- [Threat Model](docs/THREAT_MODEL.md)
-- [Testing Guide](docs/TESTING.md)
-- [Performance Baseline](docs/PERFORMANCE.md)
-- [Roadmap](docs/ROADMAP.md)
-- [Development Log](docs/DEVELOPMENT_LOG.md)
+- [Documentation Index](docs/README.md): architecture, system design, protocol, security, threat model
+- [API Reference](docs/API_REFERENCE.md) · [Database Schema](docs/DATABASE_SCHEMA.md) · [Deployment](docs/DEPLOYMENT.md)
+- [Testing](docs/TESTING.md) · [Performance](docs/PERFORMANCE.md) · [Roadmap](docs/ROADMAP.md) · [Changelog](docs/CHANGELOG.md) · [Development Log](docs/DEVELOPMENT_LOG.md)
 
 ## License
 

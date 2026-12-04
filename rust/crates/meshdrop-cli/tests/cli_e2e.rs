@@ -564,3 +564,160 @@ fn receiver_refuses_unpinned_auto_accept_at_cli_startup() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+fn run_cli(bin: &str, args: &[&str]) -> std::process::Output {
+    Command::new(bin)
+        .args(args)
+        .output()
+        .expect("run meshdrop-cli")
+}
+
+#[test]
+fn cli_qr_pairing_trusted_send_and_revocation() {
+    let bin = env!("CARGO_BIN_EXE_meshdrop-cli");
+    let temp = TempDirGuard::new("e2e-pairing");
+    let home_recv = temp.path().join("home-recv");
+    let home_send = temp.path().join("home-send");
+    let dst_dir = temp.path().join("dst");
+    let src_file = temp.path().join("paired.bin");
+    let payload = deterministic_data(300 * 1024 + 5, 7);
+    std::fs::write(&src_file, &payload).expect("write source");
+    let hr = home_recv.to_str().expect("utf8");
+    let hs = home_send.to_str().expect("utf8");
+
+    // 1. Receiver hosts a pairing invite; sender joins with the printed link.
+    let mut host = Command::new(bin)
+        .args([
+            "--home",
+            hr,
+            "pair",
+            "host",
+            "--bind",
+            "127.0.0.1:0",
+            "--no-qr",
+        ])
+        .args(["--name", "PairRecv", "--ttl-secs", "60"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn pair host");
+    let stdout = host.stdout.take().expect("host stdout");
+    let (uri_tx, uri_rx) = mpsc::channel();
+    let host_reader = std::thread::spawn(move || {
+        let mut all = String::new();
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(uri) = line.strip_prefix("PAIRING_URI ") {
+                let _ = uri_tx.send(uri.trim().to_string());
+            }
+            all.push_str(&line);
+            all.push('\n');
+        }
+        all
+    });
+    let uri = uri_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("pair host printed invite");
+
+    let join = run_cli(
+        bin,
+        &["--home", hs, "pair", "join", &uri, "--name", "PairSend"],
+    );
+    assert!(
+        join.status.success(),
+        "pair join failed: {} {}",
+        String::from_utf8_lossy(&join.stdout),
+        String::from_utf8_lossy(&join.stderr)
+    );
+    assert!(host.wait().expect("wait host").success());
+    let host_out = host_reader.join().expect("host reader");
+    assert!(host_out.contains("Paired with 'PairSend'"), "{host_out}");
+
+    let list = run_cli(bin, &["--home", hr, "trust", "list"]);
+    let list_out = String::from_utf8_lossy(&list.stdout);
+    assert!(
+        list_out.contains("TRUSTED") && list_out.contains("PairSend"),
+        "{list_out}"
+    );
+
+    // 2. Paired-only receiver auto-accepts the paired sender addressed by label.
+    let receiver = spawn_receiver(
+        bin,
+        &[
+            "--home",
+            hr,
+            "--name",
+            "PairRecv",
+            "--destination",
+            dst_dir.to_str().expect("utf8"),
+            "--auto-accept",
+            "--once",
+        ],
+    );
+    let send = run_cli(
+        bin,
+        &[
+            "--home",
+            hs,
+            "send",
+            "--to",
+            "PairRecv",
+            "--connect",
+            &receiver.bound_addr,
+            "--name",
+            "PairSend",
+            "--state-dir",
+            temp.path().join("state").to_str().expect("utf8"),
+            "--file",
+            src_file.to_str().expect("utf8"),
+        ],
+    );
+    let (status, recv_out) = wait_receiver(receiver, Duration::from_secs(20));
+    assert!(
+        send.status.success(),
+        "paired send failed: {} {}",
+        String::from_utf8_lossy(&send.stdout),
+        String::from_utf8_lossy(&send.stderr)
+    );
+    assert!(status.success(), "receiver failed: {recv_out}");
+    assert!(recv_out.contains("paired devices only"), "{recv_out}");
+    assert_eq!(
+        std::fs::read(dst_dir.join("paired.bin")).expect("received file"),
+        payload
+    );
+
+    // 3. After revocation the same sender is refused at the TLS handshake.
+    let revoke = run_cli(bin, &["--home", hr, "trust", "revoke", "PairSend"]);
+    assert!(revoke.status.success());
+    let receiver = spawn_receiver(
+        bin,
+        &[
+            "--home",
+            hr,
+            "--destination",
+            dst_dir.to_str().expect("utf8"),
+            "--auto-accept",
+            "--once",
+        ],
+    );
+    let denied = run_cli(
+        bin,
+        &[
+            "--home",
+            hs,
+            "send",
+            "--to",
+            "PairRecv",
+            "--connect",
+            &receiver.bound_addr,
+            "--timeout-secs",
+            "5",
+            "--state-dir",
+            temp.path().join("state").to_str().expect("utf8"),
+            "--file",
+            src_file.to_str().expect("utf8"),
+        ],
+    );
+    assert!(!denied.status.success(), "revoked sender must be refused");
+    let (status, _) = wait_receiver(receiver, Duration::from_secs(20));
+    assert!(!status.success());
+}
